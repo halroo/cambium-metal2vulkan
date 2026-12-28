@@ -55,8 +55,8 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
 /// output is the fragment's stencil reference (`FragStencilRefEXT`), the portability subset, which
 /// Vulkan requires enabled where a device lists it, with the portability features the floor asks
 /// of such a device and those of the others the translator names that it states, the vertex attribute divisor's two extensions, for the step-rate feature
-/// of their own: the KHR, and the EXT it was promoted from, whose feature and pipeline structures
-/// are the same and which a device may list alone, the imports' three: host memory by its
+/// of their own (prefer KHR for its nonzero first-instance property, use EXT only where KHR
+/// is absent, with the same feature and pipeline structures), the imports' three: host memory by its
 /// address ([`Device::import_host_memory`](crate::Device::import_host_memory)), and a dma-buf
 /// (`Device::import_dma_buf`, on Unix) through the fd's, and the
 /// exports' ([`Device::new_exported_block`](crate::Device::new_exported_block)): the fd's and
@@ -1101,8 +1101,8 @@ pub(crate) const PIPELINE_ROBUSTNESS: &[Feature] =
 /// epilog lookup calls through a null pointer.
 pub(crate) const EXTENDED_DYNAMIC_STATE: &[Feature] =
     &[feature!(extended_dynamic_state.extended_dynamic_state => ExtendedDynamicState)];
-/// The features of Metal's object and mesh functions ([`MESH_EXTENSIONS`]): enabled together where
-/// the device lists `VK_EXT_mesh_shader` and reports all three, and none otherwise. An object
+/// Metal's object and mesh stages require the extension and all three features.
+/// Multi-draw is also enabled independently for inherited indirect triangles. An object
 /// function is a task shader and a mesh function a mesh shader, and an object grid past the task
 /// limits runs in pieces of one multi-draw (`multiDrawIndirect`), so a device that lacks any one
 /// of them takes no mesh render pipeline state. No answer chooses a second form.
@@ -1490,7 +1490,8 @@ pub struct Capabilities {
     /// the pipeline-library one where [`pipeline_libraries`](Self::pipeline_libraries) holds.
     pub features: Features,
     /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`], then each of
-    /// [`OPTIONAL_EXTENSIONS`] the device lists, then [`ATTACHMENT_READ_EXTENSIONS`] where
+    /// [`OPTIONAL_EXTENSIONS`] the device lists (only KHR where both divisor names are listed),
+    /// then [`ATTACHMENT_READ_EXTENSIONS`] where
     /// [`feedback_loop`](Self::feedback_loop) holds or [`RASTER_ORDER_EXTENSIONS`] where
     /// [`raster_order`](Self::raster_order) holds, then [`BORDER_SWIZZLE_EXTENSIONS`] where the
     /// device lists them and reports both the border swizzle's features, then
@@ -2021,6 +2022,8 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         }
     }
     let indirect_commands = indirect_commands(device, &mut features);
+    // Inherited triangle commands can use multi-draw independently of mesh support.
+    features.core.multi_draw_indirect = reported.core.multi_draw_indirect;
     let mesh = MESH_EXTENSIONS.iter().all(|&name| listed(name))
         && (MESH_STAGES.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
     if mesh {
@@ -2063,11 +2066,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         features,
         extensions: DEVICE_EXTENSIONS
             .iter()
-            .chain(
-                OPTIONAL_EXTENSIONS
-                    .iter()
-                    .filter(|&&extension| listed(extension)),
-            )
+            .chain(OPTIONAL_EXTENSIONS.iter().filter(|&&extension| {
+                listed(extension)
+                    && (extension != ash::ext::vertex_attribute_divisor::NAME
+                        || !listed(ash::khr::vertex_attribute_divisor::NAME))
+            }))
             .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
             .chain(RASTER_ORDER_EXTENSIONS.iter().filter(|_| raster_order))
             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))

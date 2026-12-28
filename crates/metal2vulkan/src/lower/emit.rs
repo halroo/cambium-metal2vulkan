@@ -111,11 +111,18 @@ fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Declared> {
         width: 32,
         signed: false,
     })?;
-    for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else {
-            continue;
-        };
-        let ty = match crate::lower::push::shape(f.field) {
+    let mut pushed: Vec<(u32, PushField)> = plan
+        .push
+        .fields
+        .iter()
+        .filter_map(|f| match f.loc {
+            PushLoc::Push { offset } => Some((offset, f.field)),
+            _ => None,
+        })
+        .collect();
+    pushed.sort_by_key(|&(offset, _)| offset);
+    for (offset, field) in pushed {
+        let ty = match crate::lower::push::shape(field) {
             crate::lower::push::FieldShape::U32 => u32_,
             // Interned only when placed: a 64-bit type requires `shaderInt64`.
             crate::lower::push::FieldShape::U64 => mb.ty(Type::Int {
@@ -136,7 +143,7 @@ fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Declared> {
                 })?
             }
         };
-        d.push.push(mb.push_member(f.field, ty, offset)?);
+        d.push.push(mb.push_member(field, ty, offset)?);
     }
     // The floor's tail word, above every placed field (`PushPlacement::tail_word`).
     if let Some(at) = plan.push.tail_word {
@@ -167,6 +174,9 @@ pub struct EmitCx<'a> {
     pub entry: &'a Entry,
     pub body: &'a Body,
     pub plan: &'a Plan,
+    /// Vertex and base vertex after the optional inherited command's index fetch.
+    /// Computed once in the entry before any user access.
+    pub indirect_vertex: Option<[SValue; 2]>,
     pub decl: &'a Declared,
     /// The SPIR-V value of each AIR value in the block being emitted, by [`ValueId`], and the
     /// values [`EmitCx::hold`] binds for the whole function.
@@ -188,6 +198,9 @@ pub struct EmitCx<'a> {
     /// entry block but where a hook closed a construct there: a dispatch past its grid
     /// (`dispatch::emit_entry`) returns from an arm, and the hooks after it run in its merge.
     hooks_block: Option<SBlockId>,
+    /// Invariant values emitted by entry hooks across structured blocks before [`Self::end_hooks`],
+    /// stamped onto [`Self::hooks_block`] once the hooks finish.
+    hook_memo: Vec<(Invariant, SValue)>,
     /// While a workgroup synchronization of a predicated walk is emitted, the calling invocation's
     /// live flag: a lane that is not live takes part with null operands. `None`: every invocation
     /// executing the synchronization is live.
@@ -250,8 +263,7 @@ enum Invariant {
     /// A value of a buffer slot's address ([`SlotMemo`]).
     Slot(SlotMemo),
     /// Value `part` of texture slot `texture`'s extended-range decode for a site of lanes `lanes`
-    /// (`width` of them) ([`EmitCx::extended_decode`]), made from its word in the function's first
-    /// block.
+    /// (`width` of them) ([`EmitCx::extended_decode`]), made from its word at a use.
     Extended {
         texture: u32,
         lanes: u32,
@@ -294,9 +306,11 @@ impl<'a> EmitCx<'a> {
             env: Vec::new(),
             bound: Vec::new(),
             memo: Vec::new(),
+            indirect_vertex: None,
             spine: Vec::new(),
             entry_block: None,
             hooks_block: None,
+            hook_memo: Vec::new(),
             live: None,
             active: None,
             entry_live: None,
@@ -355,6 +369,14 @@ impl<'a> EmitCx<'a> {
     /// Record the open block as the one the entry hooks end in, where the walk starts.
     fn end_hooks(&mut self, fb: &FunctionBuilder<'_>) -> BResult<()> {
         self.hooks_block = fb.current_block();
+        if let Some(hooks) = self.hooks_block {
+            for (key, v) in self.hook_memo.drain(..) {
+                match self.memo.iter_mut().find(|(k, _, _)| *k == key) {
+                    Some(e) => *e = (key, v, hooks),
+                    None => self.memo.push((key, v, hooks)),
+                }
+            }
+        }
         Ok(())
     }
 
@@ -669,10 +691,10 @@ impl<'a> EmitCx<'a> {
     }
 
     /// Texture slot `texture`'s extended-range decode for a site whose value is `width` lanes of
-    /// kind `lanes` (`lower::texture::extended_unorm::Decode`, as its `count` parts): `make`'s
-    /// values, made once in the function's first block from the slot's word, a push field
-    /// [`EmitCx::load_push_fields`] loads there, and constants, so they dominate every site and
-    /// each site of the binding adds its arithmetic and one select, no test of its own.
+    /// kind `lanes` (`lower::texture::extended_unorm::Decode`, as its `count` parts). Share the
+    /// decode where its definition dominates the site. Only the packed word needs to be ready
+    /// at entry. Expanding every slot there keeps all their masks, scales and bounds live across
+    /// unrelated branches, even when only one of those branches samples the slot.
     pub(crate) fn extended_decode(
         &mut self,
         fb: &mut FunctionBuilder<'_>,
@@ -689,9 +711,9 @@ impl<'a> EmitCx<'a> {
         if let Some(parts) = recalled {
             return Ok(parts);
         }
-        let made = fb.in_entry_block(|fb| make(self, fb))?;
+        let made = make(self, fb)?;
         for (part, &v) in (0u8..).zip(&made) {
-            self.remember_at_entry(fb, key(part), v);
+            self.remember(fb, key(part), v);
         }
         Ok(made)
     }
@@ -721,6 +743,56 @@ impl<'a> EmitCx<'a> {
         Ok(v)
     }
 
+    pub(crate) fn recall_pixel_pair(
+        &self,
+        fb: &FunctionBuilder<'_>,
+        (texture, sampler, lanes, part): (u32, u32, u8, u8),
+    ) -> Option<SValue> {
+        self.recall(
+            fb,
+            Invariant::PixelPair {
+                texture,
+                sampler,
+                lanes,
+                part,
+            },
+        )
+    }
+
+    pub(crate) fn remember_pixel_pair(
+        &mut self,
+        fb: &FunctionBuilder<'_>,
+        (texture, sampler, lanes, part): (u32, u32, u8, u8),
+        v: SValue,
+    ) {
+        self.remember(
+            fb,
+            Invariant::PixelPair {
+                texture,
+                sampler,
+                lanes,
+                part,
+            },
+            v,
+        );
+    }
+
+    pub(crate) fn remember_pixel_pair_hook(
+        &mut self,
+        (texture, sampler, lanes, part): (u32, u32, u8, u8),
+        v: SValue,
+    ) {
+        self.hook_memo.push((
+            Invariant::PixelPair {
+                texture,
+                sampler,
+                lanes,
+                part,
+            },
+            v,
+        ));
+    }
+
     /// Line `line` of the function's parameter block at device address `block`
     /// (`access::table::read_line`), read once where it dominates the open block:
     /// [`EmitCx::load_push_fields`] reads every spilled field in the function's first block, so
@@ -744,12 +816,10 @@ impl<'a> EmitCx<'a> {
     /// member or `ArgumentTable` entry ([`EmitCx::load_push_field`]): a flat variant reads its
     /// grid from its dispatch's region record, and a folded variant its region and group counts.
     fn derives(&self, field: PushField) -> bool {
-        let flat = self
-            .plan
-            .dispatch
-            .as_ref()
-            .is_some_and(|d| d.flat_grid || d.folded_groups);
-        matches!(field, PushField::DispatchRegion) && flat
+        matches!(field, PushField::DispatchRegion)
+            && self.plan.dispatch.as_ref().is_some_and(|d| {
+                d.flat_grid || d.folded_groups || (d.at_max && self.plan.stage == Stage::Kernel)
+            })
     }
 
     /// Load push field `field` in the open block.
@@ -770,7 +840,27 @@ impl<'a> EmitCx<'a> {
                 _ => Err(self.fail("a derived push field without its source")),
             };
         }
-        self.held_push_field(fb, field)
+        let value = self.held_push_field(fb, field)?;
+        if let Some((slot, object)) = self
+            .plan
+            .families
+            .stage_io
+            .draw_word
+            .filter(|&(slot, _)| field == PushField::SlotGuestBase(slot))
+        {
+            let stride = self.push_field(fb, PushField::DrawBufferStride(slot))?;
+            let zero = fb.u32_const(0)?;
+            let zero = fb.module().const_value(zero)?;
+            let ordinary = fb.binary(BinOp::IEqual, stride, zero)?;
+            let global = stage_io::object_global(self, object)?;
+            let ptr = fb.module().global_value(global)?;
+            let index = fb.load(ptr, MemAccess::default())?;
+            let base = fb.binary(BinOp::IMul, index, stride)?;
+            let low = fb.composite_extract(value, &[0])?;
+            let low = fb.select(ordinary, low, base)?;
+            return fb.composite_insert(low, value, &[0]);
+        }
+        Ok(value)
     }
 
     /// Push field `field` as the push block or the stage's `ArgumentTable` holds it, whatever the
@@ -1003,9 +1093,11 @@ impl<'a> Emitter<'a> {
                 env: vec![None; plan.values.len()],
                 bound: Vec::new(),
                 memo: Vec::new(),
+                indirect_vertex: None,
                 spine: Vec::new(),
                 entry_block: None,
                 hooks_block: None,
+                hook_memo: Vec::new(),
                 live: None,
                 active: None,
                 entry_live: None,
@@ -1682,6 +1774,7 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
                 .and_then(|()| stage_io::emit_draw_entry(&mut em.cx, &mut fb))
                 .and_then(|()| stage_io::emit_entry(&mut em.cx, &mut fb))
                 .and_then(|()| tessellation::emit_entry(&mut em.cx, &mut fb))
+                .and_then(|()| sampler::emit_entry(&mut em.cx, &mut fb))
                 .and_then(|()| fragment::emit_entry(&mut em.cx, &mut fb))
                 .and_then(|()| em.cx.end_hooks(&fb))
                 // The reads where some of the quad may have left end their block: the body
@@ -1850,5 +1943,312 @@ mod tests {
         );
         assert_eq!(phis.get(&b.raw()), Some(&vec![pv]));
         assert_eq!(phis.get(&d.raw()), Some(&vec![rv]));
+    }
+
+    /// On a profile without `VK_EXT_pipeline_robustness` (`!binds_kernel_buffers()`), a checked
+    /// kernel buffer places `PushField::SlotBounds` as the push block's tail (`tail_layout` moves
+    /// it 24 bytes above all non-tail fields). When `inputs.texture_extents` also places
+    /// `PushField::TextureExtent` (which sorts after `SlotBounds` in `PushField`'s enum order,
+    /// yet sits at a lower byte offset), `declare` must emit push members in ascending byte-offset
+    /// order so `ModuleBuilder::push_member` never rejects with `GlobalRule::PushOrder`.
+    #[test]
+    fn pushed_tail_slot_bounds_and_texture_extent_declare_in_offset_order() {
+        use crate::air::abi::{
+            AbiInt, Access, ArgTypeInfo, BufferArg, Builtin, EntryPoint, ParamBinding, ParamRole,
+            SamplerState, Slot, Stage as AbiStage, TextureArg,
+        };
+        use crate::air::intrinsics::AirIntrinsic;
+        use crate::air::ir::{
+            AddrSpace, Align, ArgIdx, BinOp as AirBinOp, Call, Callee, CastOp, Const, DataLayout,
+            IntFlags, TailKind, Value as AirValue,
+        };
+        use crate::device::{Device, VkExtension, VkFeature};
+        use crate::error::DiagName;
+        use crate::graph::{Cfg, DomTree};
+        use crate::lower::select::LowerInputs;
+        use crate::pipeline::testing::{description, meter};
+
+        const DL: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
+
+        let mut desc = description("intel-irisxe-anv").expect("intel-irisxe-anv");
+        desc.features.remove(&VkFeature::PipelineRobustness);
+        desc.features.remove(&VkFeature::Maintenance8);
+        desc.extensions.remove(&VkExtension::ExtPipelineRobustness);
+        desc.extensions.remove(&VkExtension::KhrMaintenance8);
+        desc.limits.max_push_constants_size = 128;
+        let profile = Device::from_queries(desc)
+            .expect("derive profile")
+            .profile()
+            .clone();
+        assert!(!profile.binds_kernel_buffers());
+
+        let mut mb = AirBuilder::new();
+        mb.set_data_layout(DataLayout::parse(DL).expect("datalayout"));
+        let void = mb.void();
+        let i1 = mb.int(1);
+        let i8t = mb.int(8);
+        let i32t = mb.int(32);
+        let f32t = mb.float();
+        let v2i32 = mb.vector(i32t, 2);
+        let v2f32 = mb.vector(f32t, 2);
+        let v3i32 = mb.vector(i32t, 3);
+        let v4f32 = mb.vector(f32t, 4);
+        let sample_ret = mb.struct_ty(&[v4f32, i8t]);
+        let dev = mb.ptr(AddrSpace::Device);
+        let cst = mb.ptr(AddrSpace::Constant);
+
+        let smp_init = mb.constant(i32t, Const::Int(0));
+        let smp_global = mb.simple_global("smp", i32t, AddrSpace::Constant, Some(smp_init));
+        let smp_ptr = mb.global_addr(smp_global);
+
+        let sample_name = "air.sample_texture_2d.v4f32";
+        let sample_ty = mb.fn_ty(
+            sample_ret,
+            &[dev, cst, v2f32, i1, v2i32, i1, f32t, f32t, i32t],
+        );
+        let sample_decl = mb.declare(sample_name, sample_ty);
+        let sample_op = AirIntrinsic::parse(sample_name).expect("sample intrinsic");
+
+        let width_name = "air.get_width_texture_2d";
+        let width_ty = mb.fn_ty(i32t, &[dev, i32t]);
+        let width_decl = mb.declare(width_name, width_ty);
+        let width_op = AirIntrinsic::parse(width_name).expect("get_width intrinsic");
+
+        let height_name = "air.get_height_texture_2d";
+        let height_decl = mb.declare(height_name, width_ty);
+        let height_op = AirIntrinsic::parse(height_name).expect("get_height intrinsic");
+
+        let fty = mb.fn_ty(void, &[dev, dev, v3i32]);
+        let zero_i32 = mb.const_int(i32t, 0);
+        let false_i1 = mb.const_int(i1, 0);
+        let true_i1 = mb.const_int(i1, 1);
+        let zero_f32 = AirValue::Const(mb.constant(f32t, Const::Float(0)));
+        let zero_v2f = AirValue::Const(mb.constant(v2f32, Const::Null));
+        let zero_v2i = AirValue::Const(mb.constant(v2i32, Const::Null));
+
+        let mut fb = mb.define("k", fty);
+        let call = |fb: &mut crate::air::ir::build::FunctionBuilder<'_>,
+                    ret,
+                    decl,
+                    op,
+                    args: &[AirValue]| {
+            fb.push(
+                ret,
+                InstKind::Call(Box::new(Call {
+                    callee: Callee::Air { decl, op },
+                    args: args.into(),
+                    fmf: FastMath::NONE,
+                    tail: TailKind::None,
+                    attrs: None,
+                    range: None,
+                })),
+            )
+        };
+        let arg = |i| AirValue::Arg(ArgIdx::new(i));
+        let w = call(&mut fb, i32t, width_decl, width_op, &[arg(1), zero_i32]);
+        let h = call(&mut fb, i32t, height_decl, height_op, &[arg(1), zero_i32]);
+        let wh = fb.push(
+            i32t,
+            InstKind::BinOp {
+                op: AirBinOp::Add,
+                flags: IntFlags::NONE,
+                fmf: FastMath::NONE,
+                a: w,
+                b: h,
+            },
+        );
+        let samp = call(
+            &mut fb,
+            sample_ret,
+            sample_decl,
+            sample_op,
+            &[
+                arg(1),
+                smp_ptr,
+                zero_v2f,
+                false_i1,
+                zero_v2i,
+                true_i1,
+                zero_f32,
+                zero_f32,
+                zero_i32,
+            ],
+        );
+        let texel = fb.push(
+            v4f32,
+            InstKind::ExtractValue {
+                agg: samp,
+                indices: Box::new([0]),
+            },
+        );
+        let s0 = fb.push(
+            f32t,
+            InstKind::ExtractElement {
+                vec: texel,
+                idx: zero_i32,
+            },
+        );
+        let wf = fb.push(
+            f32t,
+            InstKind::Cast {
+                op: CastOp::UIToFP,
+                v: wh,
+            },
+        );
+        let sum = fb.push(
+            f32t,
+            InstKind::BinOp {
+                op: AirBinOp::FAdd,
+                flags: IntFlags::NONE,
+                fmf: FastMath::NONE,
+                a: s0,
+                b: wf,
+            },
+        );
+        let idx = fb.push(
+            i32t,
+            InstKind::ExtractElement {
+                vec: arg(2),
+                idx: zero_i32,
+            },
+        );
+        let dst = fb.push(
+            dev,
+            InstKind::Gep {
+                src_ty: f32t,
+                base: arg(0),
+                indices: Box::new([idx]),
+                inbounds: true,
+            },
+        );
+        fb.push_void(InstKind::Store {
+            val: sum,
+            ptr: dst,
+            align: Align::from_bytes(4),
+            volatile: false,
+            atomic: None,
+        });
+        fb.ret(None);
+        let func = fb.finish();
+        let module = mb.finish().expect("valid AIR module");
+
+        let mut m = meter();
+        let body = module
+            .func(func)
+            .and_then(|f| f.body.as_ref())
+            .expect("body");
+        let cfg = Cfg::build(body, &mut m).expect("cfg");
+        let dom = DomTree::compute(&cfg, &mut m).expect("dom");
+        let slot = |index| Slot {
+            index: AbiInt::Const(index),
+            count: AbiInt::Const(1),
+        };
+        let spec = Entry {
+            func,
+            ep: EntryPoint {
+                func,
+                stage: AbiStage::Kernel {
+                    max_total_threads: None,
+                    work_group_size: None,
+                },
+                params: vec![
+                    ParamBinding {
+                        param: 0,
+                        role: ParamRole::Buffer(BufferArg {
+                            location: slot(0),
+                            access: Access::ReadWrite,
+                            space: AddrSpace::Device,
+                            buffer_size: None,
+                            layout: None,
+                            raster_order_group: None,
+                        }),
+                        unused: false,
+                        predicate: None,
+                        ty: ArgTypeInfo::default(),
+                        name: Some(DiagName::new("out")),
+                    },
+                    ParamBinding {
+                        param: 1,
+                        role: ParamRole::Texture(TextureArg {
+                            location: slot(0),
+                            access: Access::Sample,
+                            raster_order_group: None,
+                        }),
+                        unused: false,
+                        predicate: None,
+                        ty: ArgTypeInfo::default(),
+                        name: Some(DiagName::new("tex")),
+                    },
+                    ParamBinding {
+                        param: 2,
+                        role: ParamRole::Builtin(Builtin::ThreadPositionInGrid),
+                        unused: false,
+                        predicate: None,
+                        ty: ArgTypeInfo::default(),
+                        name: Some(DiagName::new("gid")),
+                    },
+                ],
+                outputs: Vec::new(),
+                name: DiagName::new("k"),
+                user_annotation: None,
+                mismatched_component_counts: false,
+            },
+            absent_handles: Vec::new(),
+            structs: Vec::new(),
+            language: None,
+            compile: Default::default(),
+            layout: module.data_layout().clone(),
+            cfg,
+            dom,
+            static_samplers: [(
+                smp_global,
+                SamplerState::from_words([0, 0]).expect("constexpr sampler"),
+            )]
+            .into_iter()
+            .collect(),
+            linked_sampler_groups: Vec::new(),
+            unnumbered_linked_samplers: false,
+            intersection_candidates: false,
+            function_constants: false,
+            undefined_reads: Vec::new(),
+            function_tables: Default::default(),
+            lockstep: Default::default(),
+            call_stack: None,
+            unmeasured_speculation: false,
+            module,
+        };
+
+        let memory =
+            crate::memory::static_root::analyze_memory(&spec, &profile, &mut m).expect("memory");
+        let mut inputs = LowerInputs::new();
+        inputs.texture_extents = true;
+        let plan = crate::lower::select::select(
+            &spec,
+            &memory,
+            &profile,
+            (&inputs, crate::lower::simd::WidestPin::Weighed),
+            &mut m,
+        )
+        .expect("select");
+
+        let bounds_off = plan.push.fields.iter().find_map(|f| match (f.field, f.loc) {
+            (PushField::SlotBounds(_), PushLoc::Push { offset }) => Some(offset),
+            _ => None,
+        });
+        let extent_off = plan.push.fields.iter().find_map(|f| match (f.field, f.loc) {
+            (PushField::TextureExtent(_), PushLoc::Push { offset }) => Some(offset),
+            _ => None,
+        });
+        assert!(
+            bounds_off.is_some() && extent_off.is_some() && bounds_off > extent_off,
+            "expected tail SlotBounds ({bounds_off:?}) above TextureExtent ({extent_off:?}): {:?}",
+            plan.push.fields
+        );
+
+        let Emitted { mut module, .. } = emit_module(&spec, &plan, &mut m).expect("emit_module");
+        crate::spirv::roll::roll_entry(&mut module, &mut m).expect("roll");
+        crate::spirv::hoist::hoist_uniform_loads(&mut module, &mut m).expect("hoist");
+        crate::spirv::carry::end_dead_carries(&mut module, &mut m).expect("carry");
+        crate::spirv::verify::verify(&module, &profile, &mut m).expect("verify");
     }
 }

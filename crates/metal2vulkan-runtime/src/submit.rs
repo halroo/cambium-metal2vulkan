@@ -79,19 +79,19 @@ use crate::complete;
 use crate::counters::{home_moves, Counters, Gauge, Metric, Part, Site};
 use crate::device::{lock, Core};
 use crate::error::Error;
-use crate::event::EventInner;
+use crate::event::{EventInner, EventSignalVisibility, PendingSignal, EXTERNAL_EVENT_POLL};
 use crate::fault::{self, Timed};
 use crate::fill;
 use crate::handed::{self, Hand, Handed, HandedList, Owed};
 use crate::memory::{Block, BlockId, Due, Pass, Wake, QUIET_NANOS};
 use crate::over::{self, Leans, PrivateOvers};
-use crate::queue::QueueInner;
+use crate::queue::{LogicalPartEnd, QueueInner};
 use crate::record::{self, Reach, Recorder};
 use crate::staging::{At, Oldest, Region, Stage, BAND_LEN, REGIONS, REGION_LEN};
 use crate::texture::{Homing, Image, OverCopy, Restoring, TextureInner, TextureObject, Zeroing};
 use crate::tiled;
 use crate::times;
-use ash::vk;
+use ash::vk::{self, Handle as _};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -123,7 +123,7 @@ pub(crate) const GROUP_RUN: u64 = 16_000_000;
 /// two dispatches made 27 against 10 and took 3.28 ms against 1.85. On an RTX 3090, sixteen ran
 /// such bursts 5.1-6.5% faster. No replay stream pays it: glbench, gb and windrag on a 780M made
 /// the same submissions in every frame under both, as none of their groups passed four.
-pub(crate) const UNSEEN_JOINS: usize = 4;
+pub(crate) const UNSEEN_JOINS: usize = GROUP;
 
 /// Whether a command buffer whose queue's expected run is `run` (none before one of its command
 /// buffers retired with its GPU times) joins a held group whose members' expected runs sum to
@@ -238,6 +238,9 @@ pub(crate) struct Work {
     /// submission that left no upload unsent: they count against [`UPLOAD_BYTES`]. A texture's
     /// release adds without the work lock, which its drop may run under.
     released: AtomicU64,
+    /// Set lock-free by [`Work::wake`] so a brief post-submission spin can detect incoming commits
+    /// without contending on [`Work::state`].
+    notified: AtomicBool,
     /// The Managed buffers whose released textures over their device copies owe copies back, each
     /// once, held weakly: the next group to go takes those copies ([`WorkState::close`]). A
     /// texture's release adds without the work lock, which its drop may run under.
@@ -381,6 +384,10 @@ struct Fifo {
     /// A host wait is to come for the command buffer at this place: a group from it or before
     /// goes at once.
     send_through: u64,
+    /// Admitted logical work can send ready continuations through its sealed end.
+    continuation_through: u64,
+    /// Places already accepted when this FIFO was last abandoned.
+    abandoned_through: u64,
     /// The progress value at which the last command buffer it ended with nothing held retires:
     /// the next retires no earlier.
     behind: u64,
@@ -388,6 +395,9 @@ struct Fifo {
     /// by a submitted signal, as the command buffer's number and the segment's index, and the
     /// host time the thread, with nothing left to stage, found it so ([`WorkState::mark_holds`]).
     held_since: Option<(u64, usize, u64)>,
+    /// Mirrors the queue's staged command buffers can still have written. Kept even if a
+    /// whole-buffer completion handler that ordinarily merges them has been handed on.
+    mirror_writes: Vec<(u64, EventSignalVisibility)>,
 }
 
 struct Entry {
@@ -897,6 +907,9 @@ struct Batch {
     held: bool,
     /// Events it signals that the completion thread is not yet watching.
     watch: Vec<Arc<EventInner>>,
+    /// Writable mirror refresh before the first segment, and the host sync after the last.
+    wait_visibility: Option<Arc<dyn Fn() + Send + Sync>>,
+    signal_visibility: Option<EventSignalVisibility>,
     /// What its segments wrote of buffers under textures over a buffer in an image of their own
     /// (`crate::over`).
     leans: Leans,
@@ -1059,6 +1072,7 @@ impl Work {
             spans: Condvar::new(),
             wake_at: AtomicU64::new(u64::MAX),
             released: AtomicU64::new(0),
+            notified: AtomicBool::new(false),
             owed: Mutex::new(Vec::new()),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             counting: AtomicBool::new(false),
@@ -1224,6 +1238,7 @@ impl Work {
 
     /// Wakes the submit thread after a change [`WorkState`] recorded.
     pub(crate) fn wake(&self) {
+        self.notified.store(true, Ordering::Release);
         self.changed.notify_one();
     }
 
@@ -2062,9 +2077,12 @@ impl Work {
     /// once.
     pub(crate) fn abandon(&self, queue: &QueueInner) {
         let mut state = self.lock();
+        let place = state.take_place(queue);
         let Some(fifo) = state.fifos.iter_mut().find(|fifo| fifo.queue.is(queue)) else {
             return;
         };
+        fifo.abandoned_through = place;
+        fifo.continuation_through = 0;
         fifo.entries
             .retain_mut(|entry| match (&entry.pending, entry.held) {
                 (None, _) => {
@@ -2138,6 +2156,27 @@ impl Work {
 }
 
 impl WorkState {
+    /// Whether an external authority can unblock one of the queued segments.
+    fn awaits_external(&self) -> bool {
+        self.fifos.iter().any(|fifo| {
+            let Some(head) = fifo.entries.front() else {
+                return false;
+            };
+            if head.error.is_some() {
+                return false;
+            }
+            head.pending
+                .as_ref()
+                .and_then(|pending| pending.gpu.segments.get(pending.next))
+                .is_some_and(|segment| {
+                    segment
+                        .waits
+                        .iter()
+                        .any(|(event, _)| event.external.is_some())
+                })
+        })
+    }
+
     pub(crate) fn closed(&self) -> bool {
         self.closed
     }
@@ -2330,8 +2369,11 @@ impl WorkState {
                     group: None,
                     in_flight: VecDeque::new(),
                     send_through: 0,
+                    continuation_through: 0,
+                    abandoned_through: 0,
                     behind: 0,
                     held_since: None,
+                    mirror_writes: Vec::new(),
                 });
                 self.fifos.len() - 1
             }
@@ -2341,8 +2383,7 @@ impl WorkState {
 
     /// Takes `cb`'s place at its queue's end.
     fn push(&mut self, cb: &Arc<CbInner>) -> &mut Entry {
-        self.next_place += 1;
-        let place = self.next_place;
+        let place = self.take_place(&cb.queue);
         let entries = &mut self.fifo(&cb.queue).entries;
         entries.push_back(Entry {
             cb: Arc::clone(cb),
@@ -2352,6 +2393,13 @@ impl WorkState {
             held: None,
         });
         entries.back_mut().expect("an entry just pushed")
+    }
+
+    /// A new position in a queue, also recording sequence changes that take no FIFO entry.
+    pub(crate) fn take_place(&mut self, queue: &QueueInner) -> u64 {
+        self.next_place += 1;
+        queue.last_place.store(self.next_place, Ordering::Relaxed);
+        self.next_place
     }
 
     /// Takes `cb`'s place in its queue's FIFO.
@@ -2367,6 +2415,7 @@ impl WorkState {
         cb: &Arc<CbInner>,
         pending: Pending,
         error: Option<CommandBufferError>,
+        logical_end: Option<LogicalPartEnd>,
     ) {
         self.dirty = true;
         let enqueued = (self.fifo(&cb.queue).entries.iter_mut())
@@ -2375,8 +2424,16 @@ impl WorkState {
             Some(entry) => entry,
             None => self.push(cb),
         };
+        let through = match (&pending.logical, logical_end, error) {
+            (Some(parts), Some(end), None) => parts.accepted(entry.place, end),
+            _ => 0,
+        };
         entry.pending = Some(pending);
         entry.error = error;
+        if through != 0 {
+            let fifo = self.fifo(&cb.queue);
+            fifo.continuation_through = fifo.continuation_through.max(through);
+        }
     }
 
     /// Notes the command buffers committed and not yet scheduled, each in its queue's list
@@ -2488,7 +2545,7 @@ impl WorkState {
             }
             None => {
                 let room = room(&fifo.in_flight, run.unwrap_or(u64::MAX));
-                signals && !(self.stop || fifo.send_through >= head.place || room)
+                signals && !(self.stop || fifo.sends_through(head.place) || room)
             }
         }
     }
@@ -2559,7 +2616,11 @@ impl WorkState {
             while (fifo.in_flight.front()).is_some_and(|&(value, _)| value <= completed) {
                 fifo.in_flight.pop_front();
             }
-            !(fifo.entries.is_empty() && fifo.group.is_none() && fifo.in_flight.is_empty())
+            fifo.mirror_writes.retain(|(_, write)| write.armed());
+            !(fifo.entries.is_empty()
+                && fifo.group.is_none()
+                && fifo.in_flight.is_empty()
+                && fifo.mirror_writes.is_empty())
         });
     }
 
@@ -2575,9 +2636,13 @@ impl WorkState {
         core: &Core,
         joined: &mut Vec<Joined>,
         ended: &mut Vec<Ended>,
+        continue_at: Option<usize>,
     ) -> Step {
         let counters = &core.counters;
-        let Some((index, waits)) = self.next_ready() else {
+        let Some((index, waits)) = continue_at
+            .map(|index| (index, false))
+            .or_else(|| self.next_ready())
+        else {
             return Step::Idle;
         };
         if waits {
@@ -2589,11 +2654,16 @@ impl WorkState {
         let Some(entry) = fifo.entries.front_mut() else {
             return Step::Idle;
         };
+        let ends_continuation = entry.place == fifo.continuation_through;
         if let Some(error) = entry.error {
             if let Some(entry) = fifo.entries.pop_front() {
                 fifo.end(entry, error, ended);
             }
-            return Step::Staged;
+            return if ends_continuation && fifo.group.is_some() {
+                Step::Goes(index)
+            } else {
+                Step::Staged
+            };
         }
         // A command buffer that waits on a fence goes after each command buffer of another queue
         // held in a group or for room that updates it, which Metal would have submitted at its
@@ -2628,15 +2698,32 @@ impl WorkState {
                 }
                 fifo.behind_held(cb, pending, None, ended);
             }
-            return Step::Staged;
+            return if ends_continuation && fifo.group.is_some() {
+                Step::Goes(index)
+            } else {
+                Step::Staged
+            };
         }
         let segment = &pending.gpu.segments[pending.next];
+        let acquires = segment
+            .waits
+            .iter()
+            .any(|(event, _)| event.external.is_some());
+        let epoch = fifo.queue.external_wait_epoch.load(Ordering::Relaxed) + u64::from(acquires);
+        let refresh = pending
+            .gpu
+            .mirrors
+            .as_ref()
+            .filter(|mirrors| mirrors.acquired != epoch)
+            .map(|mirrors| Arc::clone(&mirrors.refresh));
         // A segment that leans on the leading copy for a buffer an earlier segment of the group
         // wrote leads its group, so its copy follows the write (`crate::over`); so does one that
         // reaches a Managed buffer a texture over which an earlier segment of the group wrote, so
         // its upload takes the copy back the write owes (`Batch::owes_over`).
         if (fifo.group.as_ref()).is_some_and(|group| {
-            group.leans.conflicts(&segment.overs) || group.owes_over(&segment.managed_reached)
+            refresh.is_some()
+                || group.leans.conflicts(&segment.overs)
+                || group.owes_over(&segment.managed_reached)
         }) {
             return Step::Goes(index);
         }
@@ -2679,6 +2766,8 @@ impl WorkState {
             apart: false,
             held: false,
             watch: Vec::new(),
+            wait_visibility: None,
+            signal_visibility: None,
             leans: Leans::default(),
             overs: Vec::new(),
             backs: Vec::new(),
@@ -2768,7 +2857,21 @@ impl WorkState {
                 }
             }
         }
-        let staged = stage(segment, seq, &mut group.watch);
+        if acquires {
+            fifo.queue
+                .external_wait_epoch
+                .store(epoch, Ordering::Release);
+        }
+        if let Some(mirrors) = &mut pending.gpu.mirrors {
+            if let Some(refresh) = refresh {
+                group.wait_visibility = Some(refresh);
+                mirrors.acquired = epoch;
+            }
+            if let (true, Some(writes)) = (leads, &mirrors.writes) {
+                fifo.mirror_writes.push((pending.seq, writes.clone()));
+            }
+        }
+        let staged = stage(segment, group, pending.seq, &fifo.mirror_writes);
         let at = (pending.seq, pending.next);
         if let Some((.., since)) =
             (fifo.held_since).take_if(|&mut (seq, next, _)| (seq, next) == at)
@@ -2813,16 +2916,16 @@ impl WorkState {
         // A command buffer held for room behind it joins it or, not taken, sends it first: with
         // room the two would have been staged together.
         let held_behind = (fifo.entries.front()).is_some_and(|entry| entry.held.is_some());
-        if signals {
+        if signals || ends_continuation {
             return Step::Goes(index);
         }
         if held_behind || !fifo.goes(stop) {
             return Step::Staged;
         }
-        // One that goes for room, no host wait to come for it, takes first the command buffers of
-        // its queue already committed and ready behind it, each the next staged.
-        let for_room = !stop && (fifo.group.as_ref()).is_some_and(|g| fifo.send_through < g.first);
-        match for_room && self.takes_next(index) {
+        // One that goes now takes first the command buffers of its queue already committed and
+        // ready behind it in `fifo.entries`, each the next staged, even when `in_flight.len() < 2`
+        // or a host wait requested `send_through` through a later entry.
+        match !stop && self.takes_next(index) {
             true => Step::Staged,
             false => Step::Goes(index),
         }
@@ -2939,7 +3042,6 @@ impl WorkState {
             core.counters
                 .count_by(Metric::ManagedOverReleaseCopies, taken);
         }
-        batch.take(taken);
         // One progress value, or, where it goes member by member, one for each part, the last
         // part's the highest (`submit`): each command buffer retires at its own part's, so one
         // ahead of a long one is seen complete at its own end. The queue counts it one submission
@@ -2961,22 +3063,51 @@ impl WorkState {
             false => value,
         };
         fifo.in_flight.push_back((value, batch.run));
+        let mut continuation = fifo.continuation_through;
+        let abandoned_through = fifo.abandoned_through;
+        let leads = &batch.leads;
+        let mut admit = |pending: &Pending| {
+            let Some(parts) = &pending.logical else {
+                return;
+            };
+            let commands = pending.gpu.segments[..pending.next]
+                .iter()
+                .rev()
+                .any(|segment| {
+                    segment.command.is_some()
+                        || !segment.signals.is_empty()
+                        || !segment.binary.is_empty()
+                });
+            if commands || taken.iter().any(|(lead, _)| leads[*lead] == pending.seq) {
+                let through = parts.admit();
+                if through > abandoned_through {
+                    continuation = continuation.max(through);
+                }
+            }
+        };
         if batch.partial {
             if let Some(Entry {
                 pending: Some(pending),
+                error,
                 ..
             }) = fifo.entries.front_mut()
             {
                 pending.value = value;
                 pending.gpu.fences.submitted(value);
+                if error.is_none() {
+                    admit(pending);
+                }
             }
         }
         for ((_, pending, error), &part) in (batch.finished.iter_mut()).zip(&batch.parts_of) {
             pending.value = (first + part as u64).min(value);
             if error.is_none() {
                 pending.gpu.fences.submitted(pending.value);
+                admit(pending);
             }
         }
+        batch.take(taken);
+        fifo.continuation_through = continuation;
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         (self.assigned)
             .extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, pending.value)));
@@ -2998,6 +3129,8 @@ impl WorkState {
             return;
         }
         for fifo in &mut self.fifos {
+            fifo.mirror_writes
+                .retain(|(seq, _)| !withdrawn.contains(seq));
             let Some(entry) = fifo.entries.front_mut() else {
                 continue;
             };
@@ -3033,6 +3166,39 @@ impl WorkState {
             .min_by_key(|&(_, first)| first)
             .map(|(other, _)| other)
     }
+
+    /// A continuation scheduled ahead of an already staged group. Leave event waits and
+    /// signals to the ordinary path so this cannot use or introduce an unsent signal.
+    fn continues_before(&self, index: usize) -> Option<usize> {
+        let staged = &self.fifos[index];
+        staged.group.as_ref()?;
+        let before = staged.first_committed();
+        self.fifos
+            .iter()
+            .enumerate()
+            .filter_map(|(other, fifo)| {
+                let head = fifo.entries.front()?;
+                if other == index || head.place > fifo.continuation_through || head.error.is_some()
+                {
+                    return None;
+                }
+                let pending = head.pending.as_ref()?;
+                (pending.seq < before
+                    && pending
+                        .gpu
+                        .segments
+                        .get(pending.next)
+                        .is_none_or(|segment| {
+                            segment.waits.is_empty()
+                                && segment.signals.is_empty()
+                                && segment.binary.is_empty()
+                        })
+                    && self.updater_held(other).is_none())
+                .then_some((pending.seq, other))
+            })
+            .min()
+            .map(|(_, other)| other)
+    }
 }
 
 impl Batch {
@@ -3058,6 +3224,10 @@ impl Batch {
 }
 
 impl Fifo {
+    fn sends_through(&self, place: u64) -> bool {
+        self.send_through.max(self.continuation_through) >= place
+    }
+
     /// Its head's pending part, where its head is committed.
     fn head(&self) -> Option<&Pending> {
         (self.entries.front()).and_then(|entry| entry.pending.as_ref())
@@ -3069,7 +3239,7 @@ impl Fifo {
     /// waits for the round to end.
     fn goes(&self, stop: bool) -> bool {
         self.group.as_ref().is_some_and(|group| {
-            stop || self.send_through >= group.first || room(&self.in_flight, group.run)
+            stop || self.sends_through(group.first) || room(&self.in_flight, group.run)
         })
     }
 
@@ -3099,6 +3269,12 @@ impl Fifo {
             cb.end_uncommitted(error);
             return;
         };
+        // The first segment may already have registered a whole-buffer writeback. A later
+        // signal can be staged before this error retires. Unlink it now, leaving the pending
+        // command buffer to release the callback outside the submit lock.
+        if pending.next != 0 {
+            self.mirror_writes.retain(|(seq, _)| *seq != pending.seq);
+        }
         if let Some(group) = &mut self.group {
             // The head whose segments the group holds is ended now, if it was the head.
             group.partial = false;
@@ -3141,6 +3317,9 @@ impl Fifo {
 /// Whether every wait of `segment` is met by the host's value or by a submitted signal.
 fn ready(segment: &Segment) -> bool {
     segment.waits.iter().all(|(event, value)| {
+        if let Some(timeline) = &event.external {
+            return timeline.value() >= *value;
+        }
         let state = lock(&event.state);
         state.floor >= *value || state.submitted >= *value
     })
@@ -3157,7 +3336,12 @@ fn ready(segment: &Segment) -> bool {
 /// with it. It names its command buffer, numbered `seq`, each event whose signal it counted with
 /// the value that event had submitted before, and its moves in place (`crate::alias`), for a
 /// withdrawal ([`withdraw`]).
-fn stage(segment: &Segment, seq: u64, watch: &mut Vec<Arc<EventInner>>) -> Staged {
+fn stage(
+    segment: &Segment,
+    batch: &mut Batch,
+    seq: u64,
+    mirror_writes: &[(u64, EventSignalVisibility)],
+) -> Staged {
     let mut staged = Staged {
         command: segment
             .command
@@ -3170,7 +3354,11 @@ fn stage(segment: &Segment, seq: u64, watch: &mut Vec<Arc<EventInner>>) -> Stage
     }
     for (event, value) in &segment.signals {
         let mut state = lock(&event.state);
-        if *value <= state.submitted.max(state.floor) {
+        let floor = event
+            .external
+            .as_ref()
+            .map_or(state.floor, |timeline| timeline.value());
+        if *value <= state.submitted.max(floor) {
             continue;
         }
         // The semaphore counts the event's signals (`crate::event`): this one signals it to the
@@ -3178,16 +3366,46 @@ fn stage(segment: &Segment, seq: u64, watch: &mut Vec<Arc<EventInner>>) -> Stage
         staged.counted.push((Arc::clone(event), state.submitted));
         state.submitted = *value;
         state.signals += 1;
-        let count = state.signals;
-        state.pending.push_back((count, *value));
+        let serial = state.signals;
+        if event.external.is_some() && batch.signal_visibility.is_none() {
+            let earlier = mirror_writes
+                .iter()
+                .filter(|(previous, write)| *previous != seq && write.armed())
+                .map(|(_, write)| write.clone());
+            let current = segment
+                .signal_visibility
+                .iter()
+                .filter(|write| write.armed())
+                .cloned();
+            let writes: Vec<_> = earlier.chain(current).collect();
+            if !writes.is_empty() {
+                let visibility = EventSignalVisibility::default();
+                visibility.set(move || {
+                    for write in writes {
+                        write.synchronize();
+                    }
+                });
+                batch.signal_visibility = Some(visibility);
+            }
+        }
+        let visibility = event
+            .external
+            .as_ref()
+            .and(batch.signal_visibility.as_ref())
+            .cloned();
+        state.pending.push_back(PendingSignal {
+            serial,
+            value: *value,
+            visibility,
+        });
         if !state.watched {
             state.watched = true;
-            watch.push(Arc::clone(event));
+            batch.watch.push(Arc::clone(event));
         }
         staged.signals.push(
             vk::SemaphoreSubmitInfo::default()
                 .semaphore(event.semaphore)
-                .value(count)
+                .value(serial)
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
         );
     }
@@ -3277,11 +3495,40 @@ pub(crate) fn run(core: Arc<Core>) {
             core.done.stop(&core);
             return;
         }
+        #[cfg(not(test))]
+        if !state.dirty && !state.awaits_external() {
+            work.notified.store(false, Ordering::Release);
+            drop(state);
+            let deadline = times::host_time().saturating_add(2_000);
+            loop {
+                for _ in 0..16 {
+                    if work.notified.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                if work.notified.load(Ordering::Acquire) || times::host_time() >= deadline {
+                    break;
+                }
+            }
+            state = work.lock();
+        }
         while !state.dirty {
-            state = work
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            if state.awaits_external() {
+                let (woken, timeout) = work
+                    .changed
+                    .wait_timeout(state, EXTERNAL_EVENT_POLL)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = woken;
+                if timeout.timed_out() {
+                    break;
+                }
+            } else {
+                state = work
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
         state.dirty = false;
         // For the device tests: a pause holds the thread here, between passes (`Work::pause`).
@@ -3308,14 +3555,17 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
     let mut ended: Vec<Ended> = Vec::new();
     let mut sent = false;
     // The group that goes once the groups committed before it that go now have gone
-    // (`WorkState::goes_before`), before anything more is staged: nothing staged after it
-    // passes it, so no waiter goes ahead of a signal it staged.
+    // (`WorkState::goes_before`). Only an earlier continuation with no waits or signals may
+    // stage in between, so this slot still describes the only group deferred to send its signals.
     let mut then: Option<usize> = None;
     loop {
         let now = times::host_time();
-        let step = match then.take() {
-            Some(index) => Step::Goes(index),
-            None => state.step(now, core, &mut joined, &mut ended),
+        let step = match then {
+            Some(index) => match state.continues_before(index) {
+                Some(earlier) => state.step(now, core, &mut joined, &mut ended, Some(earlier)),
+                None => Step::Goes(index),
+            },
+            None => state.step(now, core, &mut joined, &mut ended, None),
         };
         let index = match step {
             Step::Idle => match state.unheld() {
@@ -3334,11 +3584,14 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
         };
         let index = match state.goes_before(index) {
             Some(before) => {
-                then = Some(index);
+                then.get_or_insert(index);
                 before
             }
             None => index,
         };
+        if then == Some(index) {
+            then = None;
+        }
         let earlier = state.progress;
         let Some((value, alone, uploads, batch)) = state.close(index, core, &work.released) else {
             continue;
@@ -3347,7 +3600,13 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
         // Scheduled handlers run here, with no lock held, before the submission they are in.
         scheduled(&mut joined);
         core.done.end_all(core, std::mem::take(&mut ended));
+        // A signal with backing work closes the batch here. The one Vulkan submit thread
+        // leaves the reached bytes alone until the completion side makes the host copy visible.
+        let visibility = batch.signal_visibility.clone();
         let withdrawn = submit(core, (earlier, value), alone, uploads, batch);
+        if let Some(visibility) = visibility {
+            visibility.wait();
+        }
         sent = true;
         state = work.lock();
         state.withdrawn(core, &withdrawn);
@@ -3417,6 +3676,8 @@ impl Batch {
             apart: false,
             held: false,
             watch: Vec::new(),
+            wait_visibility: None,
+            signal_visibility: None,
             leans: Leans::default(),
             overs: Vec::new(),
             backs: Vec::new(),
@@ -3617,6 +3878,7 @@ fn submit(
         mut segments,
         mut finished,
         watch,
+        wait_visibility,
         overs,
         backs,
         released: owed,
@@ -3706,6 +3968,26 @@ fn submit(
         // retires, and each image is in its home layout, any move there recorded before.
         unsafe {
             let copies: Vec<OverCopy> = backs.iter().map(|(_, copy, _)| *copy).collect();
+            if crate::display_trace::active()
+                && (crate::display_trace::watches_copies(&copies)
+                    || crate::display_trace::watches_copies(&overs))
+            {
+                // An upload belongs to the batch. Associate it with up to sixteen command
+                // buffers it precedes, without attributing it to one guest command.
+                let mut attached = [0; 18];
+                attached[0] = last.command.as_raw();
+                attached[1] = segments.len() as u64;
+                let mut entries = 2;
+                for command in segments
+                    .iter()
+                    .filter_map(|segment| segment.command)
+                    .take(16)
+                {
+                    attached[entries] = command.command_buffer.as_raw();
+                    entries += 1;
+                }
+                crate::display_trace::note("m2v_surface_upload_batch", &attached[..entries]);
+            }
             let (cause, counters) = (Metric::UploadBarriers, &core.counters);
             let sides = over::record_side(device, last.command, &copies, false, cause, counters)
                 + over::record_side(device, last.command, &overs, true, cause, counters);
@@ -3971,25 +4253,31 @@ fn submit(
         }
     }
     if ok.is_ok() {
+        if let Some(refresh) = wait_visibility {
+            refresh();
+        }
         // The host's writes to the Shared memory its command buffers and copy-ins reach are the
         // GPU's before it runs, where the Shared type is not host-coherent (`crate::coherence`).
         // One command buffer and no copy-in flushes its own ranges, merged at its commit.
         if let Some(flushes) = flushes {
             let Flushes { reached, copied } = *flushes;
             if let Some(coherence) = &core.coherence {
-                match (copied.is_empty(), &reached[..]) {
-                    (true, [one]) => coherence.flush(core, Point::Reach, &one.reached),
+                let result = match (copied.is_empty(), &reached[..]) {
+                    (true, [one]) => coherence.flush_checked(core, Point::Reach, &one.reached),
                     _ => {
                         let mut flushed = copied;
                         flushed.extend(
                             (reached.iter()).flat_map(|ranges| ranges.reached.iter().copied()),
                         );
                         coherence::merge(&mut flushed);
-                        coherence.flush(core, Point::Reach, &flushed);
+                        coherence.flush_checked(core, Point::Reach, &flushed)
                     }
-                }
+                };
+                ok = result;
             }
         }
+    }
+    if ok.is_ok() {
         let asked = times::host_time();
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         (core.work.asking).store(true, Ordering::SeqCst);
@@ -4139,7 +4427,13 @@ fn calls(
     parts: &[(u64, Vec<Staged>)],
     from: usize,
 ) -> Result<(), (usize, vk::Result, Timed)> {
-    for (at, (_, part)) in parts.iter().enumerate().skip(from) {
+    for (at, (progress, part)) in parts.iter().enumerate().skip(from) {
+        crate::display_capture::submitting_descriptors(
+            core,
+            *progress,
+            part.iter()
+                .filter_map(|entry| entry.command.map(|command| command.command_buffer)),
+        );
         call(core, queue, part).map_err(|(result, timed)| (at, result, timed))?;
     }
     Ok(())
@@ -4306,7 +4600,13 @@ fn withdraw(
     for (event, before) in counted.into_iter().rev() {
         let mut state = lock(&event.state);
         state.signals -= 1;
-        state.pending.pop_back();
+        if let Some(visibility) = state
+            .pending
+            .pop_back()
+            .and_then(|signal| signal.visibility)
+        {
+            visibility.finish();
+        }
         state.submitted = before;
     }
     ok.map(|()| withdrawn)

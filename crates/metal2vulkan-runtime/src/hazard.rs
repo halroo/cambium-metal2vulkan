@@ -63,6 +63,9 @@ pub(crate) struct Hazards {
     /// Since the last barrier: something was written, through a resource or through an address
     /// outside every resource.
     wrote: bool,
+    /// Since the last barrier: an image (or a shared heap / wild address that may alias an image)
+    /// was written, requiring sampled/storage image cache invalidation at the next read barrier.
+    wrote_image: bool,
     /// Since the last barrier: something was read or written.
     touched: bool,
     /// Since the last barrier: something was read through an address outside every resource,
@@ -77,6 +80,7 @@ impl Default for Hazards {
             own: Vec::new(),
             generation: 1,
             wrote: false,
+            wrote_image: false,
             touched: false,
             read_wild: false,
         }
@@ -118,6 +122,16 @@ impl Hazards {
         self.touched = true;
     }
 
+    /// Notes that a texture/image (or shared heap resource that may hold an image) was written.
+    pub(crate) fn note_image_write(&mut self) {
+        self.wrote_image = true;
+    }
+
+    /// Whether an image (or wild/heap write) occurred since the last barrier.
+    pub(crate) fn wrote_image(&self) -> bool {
+        self.wrote_image
+    }
+
     /// A read through an address outside every resource: no resource to mark, but it was touched,
     /// and any later write may be of what it read.
     pub(crate) fn mark_wild_read(&mut self) {
@@ -156,6 +170,7 @@ impl Hazards {
         }
         self.generation += 1;
         self.wrote = false;
+        self.wrote_image = false;
         self.touched = false;
         self.read_wild = false;
     }

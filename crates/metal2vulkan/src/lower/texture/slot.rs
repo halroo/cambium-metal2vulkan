@@ -55,6 +55,8 @@ pub struct Uses {
     pub read: bool,
     pub write: bool,
     pub query: bool,
+    /// The function queries a dimension of this image.
+    pub size: bool,
     /// Sampled, gathered, or LOD-queried through a combined image sampler.
     pub sample: bool,
     /// Sampled with depth comparison.
@@ -180,6 +182,8 @@ pub struct SlotPlan {
     pub two_plane: bool,
     /// The slot is rows-capable (`TextureSlot::rows`), set by [`finish`] ([`rows_capable`]).
     pub rows: bool,
+    /// The binder supplies the view extent in unused push space.
+    pub pushed_extent: bool,
 }
 
 impl SlotPlan {
@@ -198,6 +202,7 @@ impl SlotPlan {
             chroma: false,
             two_plane: false,
             rows: false,
+            pushed_extent: false,
         }
     }
 
@@ -841,14 +846,16 @@ fn texel_buffer_without_format(cx: &SelectCx<'_>, s: &SlotPlan) -> bool {
             .accesses_without_format(s.uses.read, s.uses.write)
 }
 
-/// Whether storage slot `s` of texel class `texel`, which no input names the bound format of, is
-/// read without a format by the formats' own bits alone, as a heap storage class is
+/// Whether direct storage slot `s` of texel class `texel`, which no input names the bound format
+/// of, is declared without a format by the formats' own bits alone
 /// (`DeviceProfile::storage_reads_by_format_bits`: ANV before Gfx12.5): the slot reads, the device
 /// writes without a format where the slot writes, and the class's neutral format, which an unbound
-/// slot reads, and the view of every read-write tier format the slot can hold, whose reads Metal
-/// defines, have the format's read bit (`bind::heap::tier_read_gaps`). A storage cube is the
-/// binder's 2D-array view. A texture buffer's slot is [`texel_buffer_without_format`]'s, which
-/// takes every profile this would.
+/// slot reads, has the format's read bit. At a draw or dispatch, the binder runs a formatless view
+/// directly where its format has the read bit, specializes a read-write tier format lacking the
+/// bit under `LoweringInputs::storage_images`, and refuses any other format lacking the bit at the
+/// slot (unlike a heap storage class, which shares one formatless declaration and requires every
+/// tier format's read bit in `declare_heap`). A texture buffer's slot is
+/// [`texel_buffer_without_format`]'s, which takes every profile this would.
 fn reads_by_format_bits(cx: &SelectCx<'_>, s: &SlotPlan, texel: TexelClass) -> bool {
     let profile = cx.profile;
     let Some(shape) = s.shape else {
@@ -857,28 +864,12 @@ fn reads_by_format_bits(cx: &SelectCx<'_>, s: &SlotPlan, texel: TexelClass) -> b
     if !s.uses.read
         || !profile.storage_reads_by_format_bits()
         || (s.uses.write && !profile.fields().images.storage_write_without_format)
+        || shape.dim == ImageDim::Buffer
     {
         return false;
     }
-    let (dim, arrayed) = match shape.dim {
-        ImageDim::D1 => (SymDim::D1, shape.array),
-        ImageDim::D2 => (SymDim::D2, shape.array),
-        ImageDim::D3 => (SymDim::D3, false),
-        ImageDim::Cube => (SymDim::D2, true),
-        ImageDim::Buffer => return false,
-    };
-    let class = ImageHandleClass {
-        dim,
-        arrayed,
-        multisampled: shape.ms,
-        sampled_type: texel.sampled_type(),
-        depth_compare: false,
-        access: ImageAccess::Storage,
-        format: StorageFormatClass::Unknown,
-    };
     let neutral = crate::bind::neutral::storage_neutral(texel.sampled_type());
     profile.supports_format(neutral, FormatUsage::StorageImageReadWithoutFormat)
-        && crate::bind::heap::tier_read_gaps(profile, &class).is_empty()
 }
 
 /// The format of a `ulong` storage slot that is read or written: Metal binds only an `RG32Uint`
@@ -1022,16 +1013,25 @@ pub fn max_levels(profile: &crate::device::DeviceProfile, dim: ImageDim) -> u32 
 /// `None` for a slot without them. The views are the run of set 1's storage array the slot's
 /// `PushField::TextureLevelBase` names, and no fact is stated: the consumer pushes the bound
 /// texture's level count and its run's first element. A slot that holds its texture through a
-/// view of the texture's storage alias ([`aliased`]) has them whatever its levels: the run is the
-/// only place that view is.
+/// view of the texture's storage alias ([`aliased`]), or a reading slot specialized to a declared
+/// image format of its own view (so its level-count check guards `nil`'s `R32` neutral element at
+/// index 0), has them whatever its levels.
 fn level_views(
     cx: &SelectCx<'_>,
     s: &SlotPlan,
     shape: ImageShape,
+    texel: TexelClass,
     push: &mut Vec<PushField>,
 ) -> Result<Option<u32>, Error> {
     let u = &s.uses;
-    let views = u.level_views || (aliased(cx.inputs, s) && shape.dim != ImageDim::Buffer);
+    let alias = aliased(cx.inputs, s);
+    let declared_read = u.read
+        && !u.atomic
+        && texel != TexelClass::Uint64
+        && !alias
+        && (cx.inputs.storage_images.get(&s.slot))
+            .is_some_and(|c| c.vk_format != vk::Format::UNDEFINED);
+    let views = u.level_views || ((alias || declared_read) && shape.dim != ImageDim::Buffer);
     if u.levels || views {
         push.push(PushField::TextureLevels(s.slot));
     }
@@ -1133,7 +1133,7 @@ fn declare_slot(
     };
     // Before the format: a refusal of the views holds whatever format the binder would supply.
     let views = if storage {
-        level_views(cx, s, shape, push)?
+        level_views(cx, s, shape, texel, push)?
     } else {
         None
     };
@@ -1346,6 +1346,36 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         cx.push.insert(PushField::SlotGuestBase(s.slot));
     }
     Ok(())
+}
+
+/// A dependent image-size query can stall the first sample. After buffer placement
+/// is settled, spend only spare push bytes on the bound view's dimensions. Never
+/// introduce a table load or displace a required field for this optimization.
+pub(crate) fn push_extents(cx: &mut SelectCx<'_>) {
+    use crate::lower::push;
+    if cx.stage != Stage::Kernel || !cx.inputs.texture_extents {
+        return;
+    }
+    let base = push::base(cx);
+    for s in cx.families.texture.slots.values_mut() {
+        if !s.uses.size
+            || !s.uses.sample
+            || s.texel != Some(TexelClass::Float)
+            || s.storage()
+            || !s.shape.is_some_and(|shape| {
+                shape.dim == ImageDim::D2 && !shape.array && !shape.ms && !shape.depth
+            })
+        {
+            continue;
+        }
+        let field = PushField::TextureExtent(s.slot);
+        cx.push.insert(field);
+        if push::spills(cx.stage, base, cx.profile.push_window(), &cx.push) {
+            cx.push.remove(&field);
+            break;
+        }
+        s.pushed_extent = true;
+    }
 }
 
 /// Whether slot `s` (at `index`), its uses and declaration whole, is rows-capable

@@ -49,15 +49,17 @@ fn signal(
 
 /// The values of `event`'s signals submitted and not yet seen, lowest first.
 fn pending(event: &Event) -> Vec<u64> {
-    (lock(&event.inner().state).pending.iter())
-        .map(|&(_, value)| value)
+    lock(&event.inner().state)
+        .pending
+        .iter()
+        .map(|signal| signal.value)
         .collect()
 }
 
 /// The semaphore's counts of `event`'s signals submitted and not yet seen, lowest first.
 fn pending_counts(event: &Event) -> Vec<u64> {
     (lock(&event.inner().state).pending.iter())
-        .map(|&(count, _)| count)
+        .map(|signal| signal.serial)
         .collect()
 }
 

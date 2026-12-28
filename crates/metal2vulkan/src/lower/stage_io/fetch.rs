@@ -925,6 +925,9 @@ pub(super) fn load_builtin(
     fb: &mut FunctionBuilder<'_>,
     index: usize,
 ) -> BResult<SValue> {
+    if let Some(x) = super::indirect_builtin(cx, index) {
+        return Ok(x);
+    }
     let g = super::global(cx, index)?;
     let p = fb.module().global_value(g)?;
     fb.load(p, MemAccess::default())

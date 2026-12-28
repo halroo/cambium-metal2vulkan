@@ -8,10 +8,12 @@
 //! [`OwnKernel::YCbCrStore`], which reads it and writes set 1's storage-image array.
 
 mod converted;
+mod dispatches;
 mod samples;
 mod visibility;
 
 pub use converted::{ConvertedLayout, ConvertedPlanes, YCbCrStoreBlock};
+pub use dispatches::DispatchExecution;
 pub use samples::{
     own_draw, own_ycbcr_draw, OwnDrawModules, SampleAspect, SampleBytes, SampleWrite, YCbCrDraw,
 };
@@ -39,6 +41,9 @@ pub enum OwnKernel {
     /// vertex function's range test skips. The range is clamped to the buffer's commands. Its
     /// parameter block is [`ExecutionCounts`]'s, and it is dispatched with a workgroup a part.
     ExecutionCounts,
+    /// Prepare indirect dispatch arguments and Metal grid regions for inherited compute commands.
+    /// The block and workgroup count follow [`DispatchExecution`].
+    DispatchExecution,
     /// The units of each sample of a region of a multisample texture's depth or stencil aspect,
     /// read through the texture's element of set 1's sampled-image array (binding 0) and stored
     /// into memory at a device address: Metal's copy of such a texture into a buffer, in Metal's
@@ -94,6 +99,9 @@ impl ExecutionCounts {
 pub fn own_kernel(kernel: OwnKernel, profile: &DeviceProfile) -> Result<Vec<u32>, Error> {
     let module = match kernel {
         OwnKernel::ExecutionCounts => execution_counts()?,
+        OwnKernel::DispatchExecution => {
+            dispatches::prepare(profile.limits().max_compute_work_group_count)?
+        }
         OwnKernel::SamplesToBytes { aspect, arrayed } => {
             samples::samples_to_bytes(aspect, arrayed)?
         }

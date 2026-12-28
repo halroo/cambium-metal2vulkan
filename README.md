@@ -143,7 +143,11 @@ let pipeline = device.compile_compute_pipeline(&descriptor, &Budget::standard())
 cargo run -p metal2vulkan --example api_preview   # needs llvm-as on PATH
 ```
 
-For the runtime, start at [its README](crates/metal2vulkan-runtime/README.md).
+The translator exposes [GPU record layouts](docs/API.md#indirect-command-buffers) for
+indirect draws and concurrent dispatches. The runtime executes [compute records](crates/metal2vulkan-runtime/README.md#compute-records)
+with inherited buffers and pipeline state, including GPU-selected ranges and partial
+threadgroups. [Triangle draws](crates/metal2vulkan-runtime/README.md#draw-records) can inherit
+the encoder's buffers. Draws with their own bindings require `VK_EXT_device_generated_commands`.
 
 ## Documentation
 

@@ -26,8 +26,9 @@
 //!   after it.
 //!
 //! Over (a)'s surface, a window at twice the pitch (wider than its row, as a stream's windows are)
-//! is copied, its copies counted, and its blit leaves the same sentinels. `llvm-as` assembles the
-//! draw's and the kernel's library; without it those two writes are skipped, visibly.
+//! uses explicit linear rows where supported, or a separate image. Check the initial host bytes,
+//! an overlapping image through another buffer, the copies and all sentinels. `llvm-as` assembles
+//! the draw's and the kernel's library; without it those two writes are skipped, visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
@@ -243,10 +244,14 @@ mod on_device {
         // The image's advertised range and bound range, from the texture's first byte.
         let core = device.core();
         let color = ash::vk::ImageSubresource {
-            aspect_mask: ash::vk::ImageAspectFlags::COLOR,
+            aspect_mask: texture.buffer_plane_aspect(),
             mip_level: 0,
             array_layer: 0,
         };
+        assert!(
+            color.aspect_mask == ash::vk::ImageAspectFlags::COLOR,
+            "{name}: {label}: the native layout takes priority"
+        );
         // SAFETY: the texture's image, linear, of one level and layer of a colour format.
         let (layout, bound) = unsafe {
             (
@@ -520,26 +525,56 @@ mod on_device {
             };
             writes(name, &device, pipelines.as_ref(), &place);
 
-            // Over the surface, a window at twice the pitch: copied, counted, the same sentinels.
+            // Seed through a second buffer before creating the images. Their first transition
+            // from PREINITIALIZED must preserve these pixels and every byte of padding.
+            let mut expected = Expected {
+                bytes: sentinels(span.length() as usize),
+                at: place.at,
+                pitch: 2 * pitch as usize,
+            };
+            write(&span, &expected.bytes);
+            let before = device.counters().metrics();
             let mut d =
                 TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, WIDTH, HEIGHT);
             d.usage = TextureUsage::SHADER_READ;
             let window = (surface.new_texture(&d, Some(first), place.offset, 2 * pitch))
                 .unwrap_or_else(|error| panic!("{name}: the window: {error}"));
-            assert!(
-                window.copied_over().is_some(),
-                "{name}: the window is copied"
-            );
-            let mut expected = Expected {
-                bytes: held(&span),
-                at: place.at,
-                pitch: 2 * pitch as usize,
-            };
+            let copied = window.copied_over().is_some();
+            #[cfg(target_os = "linux")]
+            if crate::tests::fetch::dma_buf::shared_rows_fit(
+                &device,
+                [WIDTH, HEIGHT],
+                2 * pitch,
+                &block,
+                AT + place.offset,
+            ) {
+                assert!(!copied, "{name}: explicit Shared rows fit the block");
+            }
+            let alias = (!copied).then(|| {
+                assert!(
+                    window.buffer_plane_aspect() == ash::vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+                    "{name}: twice the native pitch requires explicit rows"
+                );
+                let other = span
+                    .new_texture(&d, Some(first + 2), place.offset, 2 * pitch)
+                    .expect("an overlapping window over another buffer");
+                assert_ne!(window.hazard_id(), other.hazard_id());
+                assert!(window.aliases_rows(&other), "{name}: overlapping windows");
+                let initial = image(name, &other);
+                for y in 0..HEIGHT as usize {
+                    let at = expected.at + y * expected.pitch;
+                    assert_eq!(
+                        initial[y * ROW..][..ROW],
+                        expected.bytes[at..][..ROW],
+                        "{name}: preinitialized row {y}"
+                    );
+                }
+                other
+            });
             let source: Vec<u8> = (0..ROW * HEIGHT as usize)
                 .map(|i| ((i * 11 + 1) % 239) as u8)
                 .collect();
             let from = plain(name, &device, PixelFormat::BGRA8Unorm, first + 1, &source);
-            let copies = device.counters().metrics().over_copies;
             let queue = device.new_command_queue(4).expect("a queue");
             run(name, &queue, |cb| {
                 let mut blit = cb.blit_command_encoder().expect("an encoder");
@@ -557,12 +592,25 @@ mod on_device {
                 let at = y * ROW + x * 4;
                 [source[at], source[at + 1], source[at + 2], source[at + 3]]
             });
+            if let Some(other) = alias {
+                assert_eq!(
+                    image(name, &other),
+                    source,
+                    "{name}: read through the alias"
+                );
+            }
             expected.check(name, "a blit copy into the window", &span);
-            let moved = device.counters().metrics().over_copies - copies;
-            assert!(moved > 0, "{name}: the window's copies counted");
+            let after = device.counters().metrics();
+            let moved = after.over_copies - before.over_copies;
+            let bytes = after.over_copy_bytes - before.over_copy_bytes;
+            assert_eq!(moved > 0, copied, "{name}: the window's copies counted");
+            assert_eq!(
+                bytes,
+                moved * (ROW as u64) * u64::from(HEIGHT),
+                "{name}: only texel bytes"
+            );
             println!(
-                "over aliases: {name}: a window at pitch {}: copied, {moved} copies counted, every \
-                 sentinel kept",
+                "over aliases: {name}: a window at pitch {}: {moved} copies, {bytes} bytes, every sentinel kept",
                 2 * pitch
             );
             drop((window, from, queue, surface, span));

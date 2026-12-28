@@ -116,7 +116,9 @@ pub struct ComputePipelineState {
 /// ([`ComputePipelineState::dispatch_variant`]). Two keys are equal exactly when their
 /// dispatches run the same `VkPipeline`: of one compiled content, the same module, workgroup size,
 /// threadgroup memory lengths and, for a kernel that reaches an explicit imageblock, imageblock
-/// size. The states of one content share its `VkPipeline`s, so their
+/// size. For kernels with a direct texture slot's XR decode, the pre-pass prepares the
+/// ordinary form. Binding an XR texture selects a distinct variant at encode time.
+/// The states of one content share its `VkPipeline`s, so their
 /// keys compare equal; keys of different contents never do, on any device, even once one content
 /// is gone, so one memo serves every state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -125,12 +127,18 @@ pub struct DispatchVariant {
     module: Module,
     local: [u32; 3],
     lengths: Lengths,
+    pub(crate) xr: bool,
 }
 
 impl DispatchVariant {
     /// Its `VkPipeline`'s key among its kernel's variants.
     fn key(&self) -> Key<'_> {
-        (self.local, &self.lengths, self.module == Module::Tiles)
+        (
+            self.local,
+            &self.lengths,
+            self.module == Module::Tiles,
+            self.xr,
+        )
     }
 }
 
@@ -169,6 +177,7 @@ impl DispatchVariant {
             module: Module::Whole,
             local: [1, 1, 1],
             lengths: Lengths::default(),
+            xr: false,
         }
     }
 }
@@ -227,6 +236,8 @@ pub(crate) struct Compiled {
     /// The emulated-SIMD-group variant of a kernel whose `whole` module runs only whole SIMD
     /// groups, lowered with the state.
     pub(crate) emulated: Option<Lowered>,
+    /// A flagged kernel's module reading the prepared dispatch region by address.
+    commands: Option<Box<Lowered>>,
     /// The partial-threadgroups variant on emulated SIMD groups
     /// (`KernelVariant::EmulatedPartialThreadgroups`) of an observing kernel whose
     /// partial-threadgroups variant runs only whole SIMD groups: lowered at the first
@@ -422,6 +433,8 @@ impl Numbered {
 /// Which of a content's variants, each lowered with the state.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Which {
+    /// [`Compiled::commands`].
+    Commands,
     /// [`Compiled::emulated`].
     Emulated,
     /// [`Form::Sized`]'s partial-threadgroups variant.
@@ -503,9 +516,9 @@ impl VariantRefusal {
 pub(crate) enum Form {
     /// The kernel does not observe its threadgroup partition: `whole`, its partial-threadgroups
     /// variant, runs its grid in tiles (`RuntimeFact::GridTiles`): every direct dispatch in
-    /// workgroups of `GRID_TILE_THREADS`, each a `grid_tile` tile of its grid, whatever the
-    /// threadgroup size.
-    Tiled,
+    /// workgroups of `GRID_TILE_THREADS`, each a 2D/3D `encoder::image_tile` tile where `images`
+    /// holds (the kernel touches textures as well as buffers) or a `grid_tile` tile otherwise.
+    Tiled { images: bool },
     /// The kernel does not observe its partition and is image-only
     /// (`CompiledFunction::is_image_only`): `whole` runs a direct dispatch at `MultiRegion` 0,
     /// whatever the threadgroup size, in workgroups of [`SQUARE`] over a grid one deep and of its
@@ -647,8 +660,8 @@ impl More {
     }
 
     /// Where the list holds the variant `key`.
-    fn listed(&self, (size, lengths, tiles): Key<'_>) -> Option<usize> {
-        (self.made.iter()).position(|listed| listed.variant.is(size, lengths, tiles))
+    fn listed(&self, (size, lengths, tiles, xr): Key<'_>) -> Option<usize> {
+        (self.made.iter()).position(|listed| listed.variant.is(size, lengths, tiles, xr))
     }
 }
 
@@ -656,10 +669,10 @@ impl Variants {
     /// The pipeline of the variant of `size`, threadgroup memory `lengths` (the imageblock's size
     /// with them) and `tiles`, where its cell holds it, read with no lock; `more`, the list past
     /// the cells, where they are all full.
-    fn in_cells(&self, (size, lengths, tiles): Key<'_>) -> Result<Twins, bool> {
+    fn in_cells(&self, (size, lengths, tiles, xr): Key<'_>) -> Result<Twins, bool> {
         for cell in &self.cells {
             match cell.get() {
-                Some((variant, pipeline)) if variant.is(size, lengths, tiles) => {
+                Some((variant, pipeline)) if variant.is(size, lengths, tiles, xr) => {
                     return Ok(*pipeline)
                 }
                 Some(_) => {}
@@ -798,8 +811,8 @@ impl<H: FnMut(&Arc<Listed>)> Drop for Pending<'_, H> {
 }
 
 /// A variant's key: its threadgroup size, its threadgroup memory lengths and imageblock size,
-/// whether it runs a kernel's grid tiles.
-pub(crate) type Key<'a> = ([u32; 3], &'a Lengths, bool);
+/// whether it runs grid tiles and whether it keeps direct slots' XR conversion.
+pub(crate) type Key<'a> = ([u32; 3], &'a Lengths, bool, bool);
 
 /// What the runtime needs of a kernel, from the translator.
 pub(crate) struct Interface {
@@ -903,6 +916,8 @@ pub(crate) struct Interface {
     /// Where the kernel declares `SpecKey::TexelBufferWords`, what a dispatch reads to pick its
     /// words twin ([`Kernel::binds_words`]).
     pub(crate) words: Option<WordReach>,
+    /// The kernel can omit XR conversion for ordinary slot bindings.
+    pub(crate) specializes_xr: bool,
     /// The index of each threadgroup memory argument the kernel takes, in the order of
     /// [`Variant::lengths`]' words.
     pub(crate) threadgroups: Vec<u32>,
@@ -996,6 +1011,7 @@ pub(crate) enum Constant {
     MultiRegion,
     /// `TexelBufferWords`: 1 for a variant's words twin ([`Twins`]), 0 for its plain pipeline.
     TexelWords,
+    NoExtendedRangeSlots,
     /// `TextureRows`: 1, in every `VkPipeline` of a content lowered under
     /// `LoweringInputs::texture_rows`, which runs only for a dispatch that binds a texture held as
     /// rows at a slot that may take them.
@@ -1067,6 +1083,8 @@ pub(crate) enum FieldValue {
     /// A `u32`: the level count of the texture bound at the slot, 0 where none is
     /// (`PushField::TextureLevels`).
     TextureLevels(u32),
+    /// Level-zero dimensions of the sampled view at this slot.
+    TextureExtent(u32),
     /// A `u32`: the first element of the run of set 1's storage-texture array that holds the
     /// levels of the texture bound at the slot, 0 where none is (`PushField::TextureLevelBase`);
     /// the dispatch or the draw holds the texture's run first.
@@ -1081,6 +1099,8 @@ pub(crate) enum FieldValue {
     /// `dispatch_threads`, threadgroups times their size for `dispatch_threadgroups`, and zeros
     /// for an indirect dispatch, whose kernel takes the grid from its workgroup count) and 0.
     DispatchRegion,
+    /// Device address of a compute indirect command's prepared region.
+    CommandRegion,
     /// The compute encoder's stage-in region (`setStageInRegion:`), 32 bytes read as two
     /// `uvec4`: its origin and its size, each with a zero `w`.
     StageInRegion,
@@ -1173,18 +1193,25 @@ pub(crate) struct Variant {
     pub(crate) lengths: Lengths,
     /// The launches are a kernel's grid tiles (`MultiRegion` 1).
     pub(crate) tiles: bool,
+    /// Keep the direct slots' dynamic extended-range decode.
+    pub(crate) xr: bool,
 }
 
 impl Variant {
-    /// Whether this is the variant of `size`, threadgroup memory `lengths` and `tiles`.
-    fn is(&self, size: [u32; 3], lengths: &Lengths, tiles: bool) -> bool {
-        self.size == size && self.lengths == *lengths && self.tiles == tiles
+    /// Whether the launch and texture specialization match.
+    fn is(&self, size: [u32; 3], lengths: &Lengths, tiles: bool, xr: bool) -> bool {
+        self.size == size && self.lengths == *lengths && self.tiles == tiles && self.xr == xr
     }
 }
 
-/// The workgroup an image-only kernel that does not observe its threadgroup partition runs a grid
-/// one deep in ([`Form::Square`]).
-pub(crate) const SQUARE: [u32; 3] = [16, 16, 1];
+/// The workgroup an image-fetching kernel that does not observe its threadgroup partition runs a
+/// grid one deep in ([`Form::Square`], [`Form::Tiled`]): 64 threads (8x8x1) for 2D texture cache
+/// locality.
+pub(crate) const SQUARE: [u32; 3] = [8, 8, 1];
+
+/// The workgroup a non-image 2D tiling kernel runs a grid one deep in ([`Form::Tiled`]): 256
+/// threads (32x8x1), keeping every 32-lane subgroup contiguous on one `y` row.
+pub(crate) const BUFFER_TILE_2D: [u32; 3] = [32, 8, 1];
 
 impl crate::Device {
     /// `newComputePipelineStateWithDescriptor:options:reflection:error:`, without reflection.
@@ -1248,8 +1275,8 @@ impl crate::Device {
     ///
     /// Err: [`Error::Translation`], the translator's typed refusal or a descriptor Metal refuses,
     /// naming the kernel; [`Gap::IndirectCommandBuffers`] of
-    /// [`IndirectCommandsKind::ComputeCommands`] for a descriptor that sets
-    /// `supportIndirectCommandBuffers`; [`Gap::KernelInput`] for a kernel that reads what the
+    /// [`IndirectCommandsKind::ComputeCommands`] for indirect execution with a precompiled stage,
+    /// a required group size or an incompatible physical width; [`Gap::KernelInput`] for a kernel that reads what the
     /// compute encoder does not supply yet; [`Refusal::SamplerIds`] where
     /// `sampler_ids` answers another count; [`Refusal::IndicesNotGranted`] for a constexpr
     /// sampler's index; [`Limit::DeviceSamplers`](crate::Limit::DeviceSamplers);
@@ -1276,7 +1303,10 @@ impl crate::Device {
         descriptor: &ComputePipelineDescriptor,
         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
     ) -> Result<ComputePipelineState, Error> {
-        if descriptor.support_indirect_command_buffers {
+        if descriptor.support_indirect_command_buffers
+            && (!matches!(descriptor.kernel, StageSource::Function(_))
+                || descriptor.required_threads_per_threadgroup.is_some())
+        {
             return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
                 kind: IndirectCommandsKind::ComputeCommands,
             }));
@@ -1372,6 +1402,7 @@ impl Compiled {
                 inputs.two_plane_slots = chroma_slots(Stage::Kernel, chroma.planes[0]);
                 inputs.two_plane_handles = chroma.plane_handles;
                 inputs.texture_rows = rows;
+                inputs.texture_extents = true;
                 // Constant-space slots through uniform buffers where the device binds them so,
                 // which this state can lower again as storage buffers for a dispatch that needs
                 // it (`LoweringInputs::uniform_constant_buffers`); the slots no uniform range
@@ -1528,9 +1559,14 @@ impl Compiled {
         notes.dedup();
         // `partial` is `Some` for a kernel that runs at its own size: with its variant where it
         // has one.
+        let touches_images = !whole.interface.textures.is_empty()
+            || whole.interface.handle_float_images
+            || whole.interface.unbound_storage;
         let form = match (partial, image_only) {
             (Some(partial), _) => Form::Sized { partial },
-            (None, false) => Form::Tiled,
+            (None, false) => Form::Tiled {
+                images: touches_images,
+            },
             (None, true) => Form::Square,
         };
         let answers = Answers {
@@ -1538,6 +1574,53 @@ impl Compiled {
             ..answers
         };
         let mut compiled = Compiled::new(core, whole, form, emulated, (notes, answers));
+        // Only the command module takes an address in place of the region. A consumer's
+        // precompiled replay module cannot stand in for an ordinary kernel.
+        if compiled
+            .whole
+            .interface
+            .fields
+            .iter()
+            .any(|f| matches!(f.value, FieldValue::CommandRegion))
+        {
+            return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
+                kind: IndirectCommandsKind::ComputeCommands,
+            }));
+        }
+        if descriptor.support_indirect_command_buffers {
+            let Some((function, plain)) = &source else {
+                return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
+                    kind: IndirectCommandsKind::ComputeCommands,
+                }));
+            };
+            let mut inputs = plain.clone();
+            inputs.indirect_threadgroups = true;
+            let module = lower_variant(
+                &compiled.core,
+                descriptor,
+                function,
+                &inputs,
+                Found::Unlowered,
+                &compiled.whole.interface,
+            );
+            compiled.commands = Some(Box::new(module));
+            let command = compiled.command_kernel()?;
+            let width = compiled.whole.interface.max_total_threads;
+            if width > command.interface.max_total_threads
+                || command
+                    .interface
+                    .multiples
+                    .iter()
+                    .any(|&n| !width.is_multiple_of(n))
+            {
+                return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
+                    kind: IndirectCommandsKind::ComputeCommands,
+                }));
+            }
+            if command.interface.private_arena.is_some() {
+                return Err(Error::Unsupported(Gap::IndirectPrivateArena));
+            }
+        }
         // The partial-threadgroups variant on emulated SIMD groups, of an observing kernel whose
         // partial-threadgroups variant runs only whole SIMD groups: lowered at its first need,
         // not here ([`Compiled::emulated_partial`]).
@@ -1546,7 +1629,7 @@ impl Compiled {
                 partial: Partial::Beside(lowered),
             } => matches!(&**lowered, Lowered::Made(kernel, _)
                 if !kernel.interface.multiples.is_empty()),
-            Form::Sized { .. } | Form::Tiled | Form::Square => false,
+            Form::Sized { .. } | Form::Tiled { .. } | Form::Square => false,
         };
         compiled.emulated_partial = (source.filter(|_| whole_groups)).map(|(_, plain)| {
             Box::new(Lazy {
@@ -1586,8 +1669,8 @@ impl Compiled {
     /// imageblock size from the encoder.
     fn main_key(&self, descriptor: &ComputePipelineDescriptor) -> Option<DispatchVariant> {
         let (module, size) = match &self.form {
-            Form::Tiled => (Module::Tiles, [GRID_TILE_THREADS, 1, 1]),
-            Form::Square => (Module::Whole, SQUARE),
+            Form::Tiled { images: false } => (Module::Tiles, [GRID_TILE_THREADS, 1, 1]),
+            Form::Tiled { images: true } | Form::Square => (Module::Whole, SQUARE),
             Form::Sized { .. } => {
                 let size = self.declared_size(descriptor)?;
                 return self.sized_key(Dispatch::Threadgroups([1; 3]), size);
@@ -1659,6 +1742,7 @@ impl Compiled {
             linked: LinkedFunctions::new(),
             main: None,
             ragged: None,
+            commands: None,
             emulated_partial: None,
         }
     }
@@ -2143,6 +2227,14 @@ pub(crate) fn interface(
                     _,
                 ) => FieldValue::BicubicTexels(index),
                 (
+                    PushField::TextureExtent(SlotRef {
+                        stage: Stage::Kernel,
+                        class: SlotClass::Texture,
+                        index,
+                    }),
+                    Place::Push(_),
+                ) => FieldValue::TextureExtent(index),
+                (
                     PushField::TextureLevels(SlotRef {
                         stage: Stage::Kernel,
                         class: SlotClass::Texture,
@@ -2170,6 +2262,7 @@ pub(crate) fn interface(
                     FieldValue::ConstexprSampler(at)
                 }
                 (PushField::DispatchRegion, _) => FieldValue::DispatchRegion,
+                (PushField::ReplayRegionAddress, _) => FieldValue::CommandRegion,
                 (PushField::StageInRegion, _) => FieldValue::StageInRegion,
                 (PushField::StageInStride(index), _) => FieldValue::StageInStride(index),
                 (
@@ -2240,6 +2333,7 @@ pub(crate) fn interface(
     }
     let mut constants = Vec::new();
     let mut words = None;
+    let mut specializes_xr = false;
     for constant in &stage.specialization.constants {
         if constant.size != 4 {
             return Err(KernelInputKind::Specialization);
@@ -2268,6 +2362,10 @@ pub(crate) fn interface(
                     handles,
                 });
                 Constant::TexelWords
+            }
+            SpecKey::NoExtendedRangeSlots => {
+                specializes_xr = true;
+                Constant::NoExtendedRangeSlots
             }
             // A content lowered under `LoweringInputs::texture_rows`, every `VkPipeline` of which
             // takes the rows where a slot's pushed pitch is not 0.
@@ -2334,6 +2432,7 @@ pub(crate) fn interface(
         fields,
         constants,
         words,
+        specializes_xr,
         threadgroups,
         max_total_threads,
         metal_max_total_threads,
@@ -2600,7 +2699,9 @@ impl ComputePipelineState {
     ///
     /// It decides what the dispatch runs as the dispatch decides it, then makes the `VkPipeline`
     /// of the dispatch's module, workgroup size, threadgroup memory lengths, imageblock size and
-    /// grid tiles. It returns at once where that is made, or another thread is making it: a
+    /// grid tiles. As the call takes no textures, it prepares ordinary slot bindings. A kernel
+    /// that can skip XR conversion makes the general form on first use with a direct XR texture.
+    /// It returns at once where that is made, or another thread is making it: a
     /// dispatch that needs it then waits for that thread alone. It makes nothing where the
     /// dispatch would refuse its threadgroup size, its variant or its threadgroup memory, where
     /// the encoder would refuse the imageblock size of a kernel that reaches one, or where it
@@ -2645,7 +2746,7 @@ impl ComputePipelineState {
     /// No Metal counterpart: a hook for a consumer's pre-pass, beside
     /// [`prepare_dispatch`](Self::prepare_dispatch), with its arguments. The key of the
     /// `VkPipeline` the dispatch runs, decided as the dispatch and `prepare_dispatch` decide it:
-    /// dispatches whose keys are equal run one `VkPipeline`, so a pre-pass that calls
+    /// for ordinary texture slots, dispatches whose keys are equal run one `VkPipeline`, so a pre-pass that calls
     /// `prepare_dispatch` once for each key it has not met makes each pipeline once. What the
     /// decision does not read does not change the key: the size of an observing kernel's grid
     /// beyond whether its last threadgroups are partial, or a tiling kernel's direct grid and
@@ -2747,11 +2848,9 @@ impl ComputePipelineState {
         self.inner.compiled.answers.allocated_size
     }
 
-    /// `supportIndirectCommandBuffers`: false on every state the runtime makes, as a descriptor
-    /// that asks for indirect command buffers is refused at the making
-    /// ([`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::ComputeCommands`]).
+    /// `supportIndirectCommandBuffers`: whether the state has a compute command module.
     pub fn support_indirect_command_buffers(&self) -> bool {
-        false
+        self.inner.compiled.commands.is_some()
     }
 
     /// No Metal counterpart as such: each texture slot the kernel uses, by index, ascending, with
@@ -2808,7 +2907,7 @@ impl ComputePipelineState {
         if written && self.inner.source.is_some() {
             notes.push(PrecisionNote::DevicePackConversion);
         }
-        for which in [Which::Emulated, Which::Partial] {
+        for which in [Which::Emulated, Which::Partial, Which::Commands] {
             if let Some(Lowered::Made(_, more)) = compiled.variant(which) {
                 notes.extend(more);
             }
@@ -2973,6 +3072,7 @@ impl Compiled {
     /// The content's `which` variant, where it has one.
     fn variant(&self, which: Which) -> Option<&Lowered> {
         match (which, &self.form) {
+            (Which::Commands, _) => self.commands.as_deref(),
             (Which::Emulated, _) => self.emulated.as_ref(),
             (
                 Which::Partial,
@@ -2980,7 +3080,7 @@ impl Compiled {
                     partial: Partial::Beside(lowered),
                 },
             ) => Some(lowered),
-            (Which::Partial, Form::Sized { .. } | Form::Tiled | Form::Square) => None,
+            (Which::Partial, Form::Sized { .. } | Form::Tiled { .. } | Form::Square) => None,
             (Which::EmulatedPartial, _) => {
                 (self.emulated_partial.as_ref()).and_then(|lazy| lazy.lowered.get())
             }
@@ -3055,12 +3155,26 @@ impl Compiled {
         }
     }
 
+    /// The variant for encoded threadgroups. An unflagged state has no such variant.
+    pub(crate) fn command_kernel(&self) -> Result<&Kernel, Error> {
+        self.variant_kernel(Which::Commands, |_| {
+            Error::Unsupported(Gap::IndirectCommandBuffers {
+                kind: if self.commands.is_some() {
+                    IndirectCommandsKind::ComputeCommands
+                } else {
+                    IndirectCommandsKind::UnflaggedState
+                },
+            })
+        })
+    }
+
     /// The kernel whose module a dispatch of `module` runs, where the content has it made: the
     /// content's own for its whole module and its tiles, else its variant's.
     fn kernel_of(&self, module: Module) -> Option<&Kernel> {
         let which = match module {
             Module::Whole | Module::Tiles => return Some(&self.whole),
             Module::Partial => Which::Partial,
+            Module::Commands => Which::Commands,
             Module::Emulated => Which::Emulated,
             Module::EmulatedPartial => Which::EmulatedPartial,
         };
@@ -3101,6 +3215,7 @@ impl Compiled {
             module,
             local,
             lengths,
+            xr: false,
         }
     }
 
@@ -3311,11 +3426,12 @@ impl Kernel {
             made: None,
             hold,
         };
-        let (size, lengths, tiles) = variant.key();
+        let (size, lengths, tiles, xr) = variant.key();
         let made = Variant {
             size,
             lengths: *lengths,
             tiles,
+            xr,
         };
         let plain = self.make(core, &made, false)?;
         // The words twin, in the same make: a dispatch that binds a texture buffer held as words
@@ -3372,6 +3488,7 @@ impl Kernel {
                 Constant::Imageblock(axis) => variant.lengths.imageblock[axis],
                 Constant::MultiRegion => u32::from(variant.tiles),
                 Constant::TexelWords => u32::from(words),
+                Constant::NoExtendedRangeSlots => u32::from(!variant.xr),
                 Constant::TextureRows => 1,
             })
             .flat_map(u32::to_ne_bytes)
@@ -3409,6 +3526,27 @@ impl Kernel {
         let (ids, data) = self.specialization(variant, words);
         let stage = self.create(&ids, &data);
         let words = stage.specialize(self.code.words())?;
+        let profile = core.translator.profile();
+        let presets: Vec<(u32, u32)> = self
+            .interface
+            .fields
+            .iter()
+            .filter_map(|field| {
+                let (Place::Push(offset), FieldValue::ConstexprSampler(place)) =
+                    (field.place, field.value)
+                else {
+                    return None;
+                };
+                let &(_, sampler) = self
+                    .interface
+                    .constexprs
+                    .iter()
+                    .find(|&&(at, _)| at == place)?;
+                let binding = crate::presets::match_preset(profile, sampler)?;
+                Some((offset, binding))
+            })
+            .collect();
+        let words = crate::presets::promote_spirv_samplers(words, &presets);
         // The translator pins a size only for a stage the device lists in
         // `requiredSubgroupSizeStages`, and the encoder dispatches such a kernel only in whole
         // subgroups of it, so its full-subgroups flag holds.
@@ -3497,12 +3635,17 @@ impl Drop for Compiled {
             Form::Sized {
                 partial: Partial::Beside(lowered),
             } => Some(&mut **lowered),
-            Form::Sized { .. } | Form::Tiled | Form::Square => None,
+            Form::Sized { .. } | Form::Tiled { .. } | Form::Square => None,
         };
         let lazy = (self.emulated_partial.as_mut()).and_then(|lazy| lazy.lowered.get_mut());
-        for lowered in [self.emulated.as_mut(), partial, lazy]
-            .into_iter()
-            .flatten()
+        for lowered in [
+            self.emulated.as_mut(),
+            partial,
+            lazy,
+            self.commands.as_deref_mut(),
+        ]
+        .into_iter()
+        .flatten()
         {
             lowered.release(&self.core);
         }

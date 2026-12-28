@@ -327,6 +327,7 @@ surface! {
         fn specialize;
         const COMPILED_STAGE_WEIGHT;
         fn own_kernel;
+        struct DispatchExecution E;
         struct ExecutionCounts E;
         enum OwnKernel N;
         fn own_draw;
@@ -421,6 +422,7 @@ surface! {
         enum VertexFetch N;
         struct VertexFetchProjection N;
         struct FunctionHandle O;
+        struct IndirectDispatchLayout E;
         struct IndirectDrawLayout O;
         struct RenderPipelineKeys N;
         enum Mechanism N;

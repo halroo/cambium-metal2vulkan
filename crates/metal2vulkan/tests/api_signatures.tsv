@@ -147,17 +147,28 @@ assoc-const	metal2vulkan::pipeline::CommandWrites::RENDER_STATE	pub const RENDER
 assoc-const	metal2vulkan::pipeline::CommandWrites::RESET	pub const RESET: u32
 assoc-const	metal2vulkan::pipeline::CommandWrites::STAGE_IN_REGION	pub const STAGE_IN_REGION: u32
 assoc-const	metal2vulkan::pipeline::CommandWrites::THREADGROUP_MEMORY	pub const THREADGROUP_MEMORY: u32
+assoc-const	metal2vulkan::pipeline::DispatchExecution::FAULT_AT	pub const FAULT_AT: u32
+assoc-const	metal2vulkan::pipeline::DispatchExecution::REGION_AT	pub const REGION_AT: u32
+assoc-const	metal2vulkan::pipeline::DispatchExecution::STATUS_AT	pub const STATUS_AT: u32
+assoc-const	metal2vulkan::pipeline::DispatchExecution::STRIDE	pub const STRIDE: u32
+assoc-const	metal2vulkan::pipeline::DispatchExecution::WIDTH	pub const WIDTH: u32
 assoc-const	metal2vulkan::pipeline::ExecutionCounts::CAPACITY_AT	pub const CAPACITY_AT: u32
 assoc-const	metal2vulkan::pipeline::ExecutionCounts::COUNTS_AT	pub const COUNTS_AT: u32
 assoc-const	metal2vulkan::pipeline::ExecutionCounts::PART_AT	pub const PART_AT: u32
 assoc-const	metal2vulkan::pipeline::ExecutionCounts::RANGE_AT	pub const RANGE_AT: u32
 assoc-const	metal2vulkan::pipeline::FunctionHandle::NULL_WORD	pub const NULL_WORD: u32
 assoc-const	metal2vulkan::pipeline::FunctionHandle::RESERVED_WORD	pub const RESERVED_WORD: u32
+assoc-const	metal2vulkan::pipeline::IndirectDispatchLayout::CAPACITY_AT	pub const CAPACITY_AT: u32
+assoc-const	metal2vulkan::pipeline::IndirectDispatchLayout::EXACT_AT	pub const EXACT_AT: u32
+assoc-const	metal2vulkan::pipeline::IndirectDispatchLayout::HEADER_BYTES	pub const HEADER_BYTES: u32
+assoc-const	metal2vulkan::pipeline::IndirectDispatchLayout::LOCAL_AT	pub const LOCAL_AT: u32
+assoc-const	metal2vulkan::pipeline::IndirectDispatchLayout::STRIDE	pub const STRIDE: u32
 assoc-const	metal2vulkan::pipeline::IndirectDrawLayout::CAPACITY_AT	pub const CAPACITY_AT: u32
 assoc-const	metal2vulkan::pipeline::IndirectDrawLayout::FRAGMENT_SLOTS_AT	pub const FRAGMENT_SLOTS_AT: u32
 assoc-const	metal2vulkan::pipeline::IndirectDrawLayout::HEADER_BYTES	pub const HEADER_BYTES: u32
 assoc-const	metal2vulkan::pipeline::IndirectDrawLayout::INDEX_UINT16	pub const INDEX_UINT16: u32
 assoc-const	metal2vulkan::pipeline::IndirectDrawLayout::INDEX_UINT32	pub const INDEX_UINT32: u32
+assoc-const	metal2vulkan::pipeline::IndirectDrawLayout::INHERITED_SEQUENCE	pub const INHERITED_SEQUENCE: u32
 assoc-const	metal2vulkan::pipeline::IndirectDrawLayout::MAX_SLOTS	pub const MAX_SLOTS: u32
 assoc-const	metal2vulkan::pipeline::IndirectDrawLayout::NIL_AT	pub const NIL_AT: u32
 assoc-const	metal2vulkan::pipeline::IndirectDrawLayout::RESET_INDEX_AT	pub const RESET_INDEX_AT: u32
@@ -335,17 +346,28 @@ assoc-const-value	metal2vulkan::pipeline::CommandWrites::RENDER_STATE	1 <<9
 assoc-const-value	metal2vulkan::pipeline::CommandWrites::RESET	1 <<13
 assoc-const-value	metal2vulkan::pipeline::CommandWrites::STAGE_IN_REGION	1 <<11
 assoc-const-value	metal2vulkan::pipeline::CommandWrites::THREADGROUP_MEMORY	1 <<10
+assoc-const-value	metal2vulkan::pipeline::DispatchExecution::FAULT_AT	28
+assoc-const-value	metal2vulkan::pipeline::DispatchExecution::REGION_AT	16
+assoc-const-value	metal2vulkan::pipeline::DispatchExecution::STATUS_AT	12
+assoc-const-value	metal2vulkan::pipeline::DispatchExecution::STRIDE	48
+assoc-const-value	metal2vulkan::pipeline::DispatchExecution::WIDTH	64
 assoc-const-value	metal2vulkan::pipeline::ExecutionCounts::CAPACITY_AT	8
 assoc-const-value	metal2vulkan::pipeline::ExecutionCounts::COUNTS_AT	16
 assoc-const-value	metal2vulkan::pipeline::ExecutionCounts::PART_AT	12
 assoc-const-value	metal2vulkan::pipeline::ExecutionCounts::RANGE_AT	0
 assoc-const-value	metal2vulkan::pipeline::FunctionHandle::NULL_WORD	0
 assoc-const-value	metal2vulkan::pipeline::FunctionHandle::RESERVED_WORD	1
+assoc-const-value	metal2vulkan::pipeline::IndirectDispatchLayout::CAPACITY_AT	4
+assoc-const-value	metal2vulkan::pipeline::IndirectDispatchLayout::EXACT_AT	24
+assoc-const-value	metal2vulkan::pipeline::IndirectDispatchLayout::HEADER_BYTES	IndirectDrawLayout::HEADER_BYTES
+assoc-const-value	metal2vulkan::pipeline::IndirectDispatchLayout::LOCAL_AT	12
+assoc-const-value	metal2vulkan::pipeline::IndirectDispatchLayout::STRIDE	32
 assoc-const-value	metal2vulkan::pipeline::IndirectDrawLayout::CAPACITY_AT	0
 assoc-const-value	metal2vulkan::pipeline::IndirectDrawLayout::FRAGMENT_SLOTS_AT	8
 assoc-const-value	metal2vulkan::pipeline::IndirectDrawLayout::HEADER_BYTES	32
 assoc-const-value	metal2vulkan::pipeline::IndirectDrawLayout::INDEX_UINT16	0
 assoc-const-value	metal2vulkan::pipeline::IndirectDrawLayout::INDEX_UINT32	1
+assoc-const-value	metal2vulkan::pipeline::IndirectDrawLayout::INHERITED_SEQUENCE	u32::MAX
 assoc-const-value	metal2vulkan::pipeline::IndirectDrawLayout::MAX_SLOTS	31
 assoc-const-value	metal2vulkan::pipeline::IndirectDrawLayout::NIL_AT	24
 assoc-const-value	metal2vulkan::pipeline::IndirectDrawLayout::RESET_INDEX_AT	16
@@ -696,6 +718,7 @@ enum	metal2vulkan-runtime::IndirectCommandsKind	#[derive(Clone, Copy, Debug, Par
 enum	metal2vulkan-runtime::KernelInputKind	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum KernelInputKind
 enum	metal2vulkan-runtime::Limit	#[derive(Clone, Copy, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum Limit
 enum	metal2vulkan-runtime::LoadAction	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum LoadAction
+enum	metal2vulkan-runtime::LogicalPartEnd	#[derive(Clone, Copy, Debug, Eq, PartialEq)] #[non_exhaustive] pub enum LogicalPartEnd
 enum	metal2vulkan-runtime::MemoryClass	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum MemoryClass
 enum	metal2vulkan-runtime::MultisampleDepthResolveFilter	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum MultisampleDepthResolveFilter
 enum	metal2vulkan-runtime::MultisampleStencilResolveFilter	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum MultisampleStencilResolveFilter
@@ -2306,6 +2329,7 @@ field	metal2vulkan::cache::VariantKey.emulated_simdgroups	pub emulated_simdgroup
 field	metal2vulkan::cache::VariantKey.extended_range	pub extended_range: BTreeMap<SlotRef, crate::metal::format::ExtendedRange>
 field	metal2vulkan::cache::VariantKey.flat_grid	pub flat_grid: bool
 field	metal2vulkan::cache::VariantKey.folded_groups	pub folded_groups: bool
+field	metal2vulkan::cache::VariantKey.indirect_threadgroups	pub indirect_threadgroups: bool
 field	metal2vulkan::cache::VariantKey.input_attachments	pub input_attachments: bool
 field	metal2vulkan::cache::VariantKey.kept_imageblock_bytes	pub kept_imageblock_bytes: Option<u32>
 field	metal2vulkan::cache::VariantKey.line_band	pub line_band: Option<crate::pipeline::BandPrimitive>
@@ -2803,6 +2827,7 @@ field	metal2vulkan::pipeline::LoweringInputs.color_writes	pub color_writes: BTre
 field	metal2vulkan::pipeline::LoweringInputs.depth_clamp_range	pub depth_clamp_range: bool
 field	metal2vulkan::pipeline::LoweringInputs.depth_compare_clamp_mask	pub depth_compare_clamp_mask: u32
 field	metal2vulkan::pipeline::LoweringInputs.depth_range_fold	pub depth_range_fold: bool
+field	metal2vulkan::pipeline::LoweringInputs.draw_buffer_word	pub draw_buffer_word: bool
 field	metal2vulkan::pipeline::LoweringInputs.dropped_colors	pub dropped_colors: BTreeSet<u32>
 field	metal2vulkan::pipeline::LoweringInputs.emulated_simdgroups	pub emulated_simdgroups: bool
 field	metal2vulkan::pipeline::LoweringInputs.extended_range	pub extended_range: BTreeMap<SlotRef, metal::format::ExtendedRange>
@@ -2811,6 +2836,7 @@ field	metal2vulkan::pipeline::LoweringInputs.extended_unorm_colors	pub extended_
 field	metal2vulkan::pipeline::LoweringInputs.flat_grid	pub flat_grid: bool
 field	metal2vulkan::pipeline::LoweringInputs.folded_groups	pub folded_groups: bool
 field	metal2vulkan::pipeline::LoweringInputs.indirect_range	pub indirect_range: bool
+field	metal2vulkan::pipeline::LoweringInputs.indirect_threadgroups	pub indirect_threadgroups: bool
 field	metal2vulkan::pipeline::LoweringInputs.input_attachments	pub input_attachments: BTreeMap<u32, SampledType>
 field	metal2vulkan::pipeline::LoweringInputs.instanced_attributes	pub instanced_attributes: BTreeSet<u32>
 field	metal2vulkan::pipeline::LoweringInputs.kept_imageblock_bytes	pub kept_imageblock_bytes: Option<u32>
@@ -2836,6 +2862,7 @@ field	metal2vulkan::pipeline::LoweringInputs.signed_color_attachments	pub signed
 field	metal2vulkan::pipeline::LoweringInputs.stage_input	pub stage_input: Option<StageInputDescriptor>
 field	metal2vulkan::pipeline::LoweringInputs.storage_constant_buffers	pub storage_constant_buffers: BTreeSet<SlotRef>
 field	metal2vulkan::pipeline::LoweringInputs.storage_images	pub storage_images: BTreeMap<SlotRef, StorageImageChoice>
+field	metal2vulkan::pipeline::LoweringInputs.texture_extents	pub texture_extents: bool
 field	metal2vulkan::pipeline::LoweringInputs.texture_rows	pub texture_rows: bool
 field	metal2vulkan::pipeline::LoweringInputs.texture_write_rounding	pub texture_write_rounding: metal::TextureWriteRoundingMode
 field	metal2vulkan::pipeline::LoweringInputs.threadgroup_size_matches_tile_size	pub threadgroup_size_matches_tile_size: bool
@@ -3152,6 +3179,11 @@ fn	metal2vulkan-air::intrinsics::undecoded_feature	pub fn undecoded_feature(name
 fn	metal2vulkan-air::specialize	pub fn specialize(d: Decoded, r: &SpecRequest, m: &mut Meter) -> Result<Entry, Error>
 fn	metal2vulkan-air::specialize_dynamic	pub fn specialize_dynamic(d: Decoded, r: &SpecRequest, (linked, dynamic): (&[LinkedModule], &DynamicLinks), m: &mut Meter) -> Result<Entry, Error>
 fn	metal2vulkan-air::specialize_linked	pub fn specialize_linked(d: Decoded, r: &SpecRequest, linked: &[LinkedModule], m: &mut Meter) -> Result<Entry, Error>
+fn	metal2vulkan-runtime::display_trace::armed	pub fn armed() -> bool
+fn	metal2vulkan-runtime::display_trace::note	pub fn note(kind: &'static str, values: &[u64])
+fn	metal2vulkan-runtime::display_trace::select	pub fn select(texture: &Texture) -> Option<[u64; 4]>
+fn	metal2vulkan-runtime::display_trace::start	pub fn start(sink: fn(&'static str, &[u64]))
+fn	metal2vulkan-runtime::display_trace::start_input_capture	pub fn start_input_capture(directory: PathBuf, delay: Duration)
 fn	metal2vulkan-runtime::floor::enable_set	pub fn enable_set() -> EnableSet
 fn	metal2vulkan-runtime::host_time	pub fn host_time() -> u64
 fn	metal2vulkan-runtime::serve_stage	pub fn serve_stage(instance: &Instance, mut options: DeviceOptions, mut from_parent: impl Read, mut to_parent: impl Write) -> io::Result<()>
@@ -6262,6 +6294,7 @@ method	metal2vulkan-runtime::BlitCommandEncoder::synchronize_resource	pub fn syn
 method	metal2vulkan-runtime::BlitCommandEncoder::update_fence	pub fn update_fence(&mut self, fence: &Fence) -> Result<(), Error>
 method	metal2vulkan-runtime::BlitCommandEncoder::wait_for_fence	pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error>
 method	metal2vulkan-runtime::Block::external_writes_done	pub fn external_writes_done(&self) -> Result<(), Error>
+method	metal2vulkan-runtime::Block::slice	pub fn slice(&self, offset: u64, len: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<Block, Error>
 method	metal2vulkan-runtime::Block::wait_until_ready	pub fn wait_until_ready(&self) -> Result<(), Error>
 method	metal2vulkan-runtime::BlockId::get	pub fn get(self) -> u64
 method	metal2vulkan-runtime::Buffer::block	pub fn block(&self) -> BlockId
@@ -6284,21 +6317,26 @@ method	metal2vulkan-runtime::CommandBuffer::add_completed_handler	pub fn add_com
 method	metal2vulkan-runtime::CommandBuffer::add_scheduled_handler	pub fn add_scheduled_handler(&self, handler: impl FnOnce(&CommandBuffer) + Send + 'static) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::blit_command_encoder	pub fn blit_command_encoder(&self) -> Result<BlitCommandEncoder, Error>
 method	metal2vulkan-runtime::CommandBuffer::commit	pub fn commit(&self) -> Result<(), Error>
+method	metal2vulkan-runtime::CommandBuffer::commit_part	pub fn commit_part(&self, parts: &LogicalParts, end: LogicalPartEnd) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::compute_command_encoder	pub fn compute_command_encoder(&self, dispatch_type: DispatchType) -> Result<ComputeCommandEncoder, Error>
 method	metal2vulkan-runtime::CommandBuffer::declare_read_block	pub fn declare_read_block(&self, heap: BlockId) -> Result<(), Error>
+method	metal2vulkan-runtime::CommandBuffer::encode_external_signal_event	pub fn encode_external_signal_event(&self, event: &Event, value: u64) -> Result<EventSignalVisibility, Error>
 method	metal2vulkan-runtime::CommandBuffer::encode_signal_event	pub fn encode_signal_event(&self, event: &Event, value: u64) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::encode_wait_for_event	pub fn encode_wait_for_event(&self, event: &Event, value: u64) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::enqueue	pub fn enqueue(&self) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::error	pub fn error(&self) -> Option<CommandBufferError>
+method	metal2vulkan-runtime::CommandBuffer::external_wait_epoch	pub fn external_wait_epoch(&self) -> u64
 method	metal2vulkan-runtime::CommandBuffer::gpu_end_time	pub fn gpu_end_time(&self) -> u64
 method	metal2vulkan-runtime::CommandBuffer::gpu_start_time	pub fn gpu_start_time(&self) -> u64
 method	metal2vulkan-runtime::CommandBuffer::kernel_end_time	pub fn kernel_end_time(&self) -> u64
 method	metal2vulkan-runtime::CommandBuffer::kernel_start_time	pub fn kernel_start_time(&self) -> u64
+method	metal2vulkan-runtime::CommandBuffer::name_display_trace_work	pub fn name_display_trace_work(&self, work: [u64; 3])
 method	metal2vulkan-runtime::CommandBuffer::present_drawable	pub unsafe fn present_drawable(&self, drawable: &Texture, ready: vk::Semaphore) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::reads_unbound	pub fn reads_unbound(&self) -> bool
 method	metal2vulkan-runtime::CommandBuffer::render_command_encoder	pub fn render_command_encoder(&self, descriptor: &RenderPassDescriptor) -> Result<RenderCommandEncoder, Error>
 method	metal2vulkan-runtime::CommandBuffer::set_tag	pub fn set_tag(&self, tag: u64)
 method	metal2vulkan-runtime::CommandBuffer::status	pub fn status(&self) -> CommandBufferStatus
+method	metal2vulkan-runtime::CommandBuffer::synchronize_host_mirrors	pub fn synchronize_host_mirrors(&self, acquired: u64, refresh: impl Fn() + Send + Sync + 'static, writes: Option<EventSignalVisibility>) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::tag	pub fn tag(&self) -> u64
 method	metal2vulkan-runtime::CommandBuffer::wait_until_completed	pub fn wait_until_completed(&self) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::wait_until_scheduled	pub fn wait_until_scheduled(&self) -> Result<(), Error>
@@ -6307,12 +6345,15 @@ method	metal2vulkan-runtime::CommandBuffer::wrote_block	pub fn wrote_block(&self
 method	metal2vulkan-runtime::CommandQueue::abandon	pub fn abandon(&self)
 method	metal2vulkan-runtime::CommandQueue::command_buffer	pub fn command_buffer(&self) -> Result<CommandBuffer, Error>
 method	metal2vulkan-runtime::CommandQueue::device	pub fn device(&self) -> &Device
+method	metal2vulkan-runtime::CommandQueue::logical_parts	pub fn logical_parts(&self) -> LogicalParts
 method	metal2vulkan-runtime::CommandQueue::send_now	pub fn send_now(&self, command_buffer: &CommandBuffer)
 method	metal2vulkan-runtime::ComputeCommandEncoder::barrier_after_queue_stages	pub fn barrier_after_queue_stages(&mut self)
 method	metal2vulkan-runtime::ComputeCommandEncoder::dispatch_threadgroups	pub fn dispatch_threadgroups(&mut self, threadgroups_per_grid: [u32; 3], threads_per_threadgroup: [u32; 3]) -> Result<(), Error>
 method	metal2vulkan-runtime::ComputeCommandEncoder::dispatch_threadgroups_with_indirect_buffer	pub fn dispatch_threadgroups_with_indirect_buffer(&mut self, buffer: &Buffer, offset: u64, threads_per_threadgroup: [u32; 3]) -> Result<(), Error>
 method	metal2vulkan-runtime::ComputeCommandEncoder::dispatch_threads	pub fn dispatch_threads(&mut self, threads_per_grid: [u32; 3], threads_per_threadgroup: [u32; 3]) -> Result<(), Error>
 method	metal2vulkan-runtime::ComputeCommandEncoder::end_encoding	pub fn end_encoding(mut self)
+method	metal2vulkan-runtime::ComputeCommandEncoder::execute_commands_in_buffer	pub fn execute_commands_in_buffer(&mut self, buffer: &IndirectCommandBuffer, range: std::ops::Range<u32>) -> Result<(), Error>
+method	metal2vulkan-runtime::ComputeCommandEncoder::execute_commands_in_buffer_with_range	pub fn execute_commands_in_buffer_with_range(&mut self, buffer: &IndirectCommandBuffer, range_buffer: &Buffer, offset: u64) -> Result<(), Error>
 method	metal2vulkan-runtime::ComputeCommandEncoder::memory_barrier	pub fn memory_barrier(&mut self)
 method	metal2vulkan-runtime::ComputeCommandEncoder::set_buffer	pub fn set_buffer(&mut self, buffer: Option<&Buffer>, offset: u64, index: u32) -> Result<(), Error>
 method	metal2vulkan-runtime::ComputeCommandEncoder::set_buffer_offset	pub fn set_buffer_offset(&mut self, offset: u64, index: u32) -> Result<(), Error>
@@ -6377,6 +6418,7 @@ method	metal2vulkan-runtime::Device::import_d3d11_surface	pub fn import_d3d11_su
 method	metal2vulkan-runtime::Device::import_dma_buf	#[cfg(unix)] pub fn import_dma_buf(&self, fd: std::os::fd::OwnedFd, len: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
 method	metal2vulkan-runtime::Device::import_dma_bufs	#[cfg(unix)] pub fn import_dma_bufs(&self, chunks: Vec<(std::os::fd::OwnedFd, u64)>, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
 method	metal2vulkan-runtime::Device::import_host_memory	pub unsafe fn import_host_memory(&self, pointer: NonNull<u8>, len: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
+method	metal2vulkan-runtime::Device::import_scanout_dma_buf	#[cfg(unix)] pub fn import_scanout_dma_buf(&self, fd: std::os::fd::OwnedFd, len: u64, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(Block, u32), Error>
 method	metal2vulkan-runtime::Device::loss	pub fn loss(&self) -> Option<DeviceLoss>
 method	metal2vulkan-runtime::Device::loss_timing	pub fn loss_timing(&self) -> Option<LossTiming>
 method	metal2vulkan-runtime::Device::max_threadgroup_memory_length	pub fn max_threadgroup_memory_length(&self) -> u32
@@ -6390,6 +6432,7 @@ method	metal2vulkan-runtime::Device::new_depth_stencil_state	pub fn new_depth_st
 method	metal2vulkan-runtime::Device::new_drawable_texture	pub unsafe fn new_drawable_texture(&self, descriptor: &TextureDescriptor, index: Option<u32>, image: vk::Image, swapchain: &vk::SwapchainCreateInfoKHR<'_>) -> Result<Texture, Error>
 method	metal2vulkan-runtime::Device::new_event	pub fn new_event(&self) -> Result<Event, Error>
 method	metal2vulkan-runtime::Device::new_exported_block	pub fn new_exported_block(&self, handle: ExportHandle, len: u64) -> Result<(Block, Export), Error>
+method	metal2vulkan-runtime::Device::new_exported_shared_block	pub fn new_exported_shared_block(&self, handle: ExportHandle, len: u64) -> Result<(Block, Export), Error>
 method	metal2vulkan-runtime::Device::new_exported_surface	pub fn new_exported_surface(&self, spec: &SurfaceSpec<'_>) -> Result<(Surface, SurfaceExport), Error>
 method	metal2vulkan-runtime::Device::new_fence	pub fn new_fence(&self) -> Fence
 method	metal2vulkan-runtime::Device::new_heap_buffer	pub fn new_heap_buffer(&self, heap: HeapRange, offset: u64, length: u64) -> Result<Buffer, Error>
@@ -6410,6 +6453,7 @@ method	metal2vulkan-runtime::Device::recent_command_buffers	pub fn recent_comman
 method	metal2vulkan-runtime::Device::record_stage_breach	pub fn record_stage_breach(&self, request: &StageRequest, breach: StageBreach)
 method	metal2vulkan-runtime::Device::release_block	pub fn release_block(&self, block: Block) -> Result<(), Error>
 method	metal2vulkan-runtime::Device::report_loss	pub fn report_loss(&self, loss: DeviceLoss)
+method	metal2vulkan-runtime::Device::shared_event_with_timeline	pub fn shared_event_with_timeline(&self, timeline: Arc<dyn SharedEventTimeline>) -> Result<SharedEvent, Error>
 method	metal2vulkan-runtime::Device::supports_function_pointers	pub fn supports_function_pointers(&self) -> bool
 method	metal2vulkan-runtime::Device::supports_texture_sample_count	pub fn supports_texture_sample_count(&self, count: u32) -> bool
 method	metal2vulkan-runtime::Device::take_block	pub fn take_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error>
@@ -6426,6 +6470,8 @@ method	metal2vulkan-runtime::Error::basis	pub fn basis(&self) -> Option<RefusalB
 method	metal2vulkan-runtime::Event::device	pub fn device(&self) -> &Device
 method	metal2vulkan-runtime::Event::restore_signaled_value	pub fn restore_signaled_value(&self, value: u64)
 method	metal2vulkan-runtime::Event::signaled_value	pub fn signaled_value(&self) -> u64
+method	metal2vulkan-runtime::EventSignalVisibility::set	pub fn set(&self, merge: impl FnOnce() + Send + 'static)
+method	metal2vulkan-runtime::EventSignalVisibility::synchronize	pub fn synchronize(&self)
 method	metal2vulkan-runtime::FunctionDescriptor::needs_specialization	pub fn needs_specialization(&self, budget: &Budget, entries: &StageEntries) -> Result<bool, Error>
 method	metal2vulkan-runtime::FunctionDescriptor::new	pub fn new(function: Function) -> FunctionDescriptor
 method	metal2vulkan-runtime::FunctionDescriptor::with_libraries	pub fn with_libraries(mut self, libraries: DynamicLibraries) -> FunctionDescriptor
@@ -6549,6 +6595,7 @@ method	metal2vulkan-runtime::RenderCommandEncoder::set_visibility_result_mode	pu
 method	metal2vulkan-runtime::RenderCommandEncoder::update_fence	pub fn update_fence(&mut self, fence: &Fence) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::use_heap	pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::use_resource	pub fn use_resource(&mut self, resource: Resource<'_>, usage: ResourceUsage) -> Result<(), Error>
+method	metal2vulkan-runtime::RenderCommandEncoder::vertex_draws	pub fn vertex_draws(&mut self) -> VertexDraws<'_>
 method	metal2vulkan-runtime::RenderCommandEncoder::wait_for_fence	pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderPassDescriptor::precision_notes	pub fn precision_notes(&self) -> PassNotes
 method	metal2vulkan-runtime::RenderPipelineDescriptor::fragment_writes_depth_unattached	pub fn fragment_writes_depth_unattached(&self, budget: &crate::Budget, entries: &StageEntries) -> Result<bool, Error>
@@ -6583,7 +6630,10 @@ method	metal2vulkan-runtime::SamplerState::descriptor	pub fn descriptor(&self) -
 method	metal2vulkan-runtime::SamplerState::gpu_resource_id	pub fn gpu_resource_id(&self) -> ResourceId
 method	metal2vulkan-runtime::SamplerState::precision_note	pub fn precision_note(&self) -> Option<PrecisionNote>
 method	metal2vulkan-runtime::SharedEvent::as_event	pub fn as_event(&self) -> &Event
+method	metal2vulkan-runtime::SharedEvent::downgrade	pub fn downgrade(&self) -> WeakSharedEvent
+method	metal2vulkan-runtime::SharedEvent::has_external_timeline	pub fn has_external_timeline(&self) -> bool
 method	metal2vulkan-runtime::SharedEvent::notify_listener	pub fn notify_listener(&self, value: u64, listener: impl FnOnce(u64) + Send + 'static) -> Result<(), Error>
+method	metal2vulkan-runtime::SharedEvent::poke_external	pub fn poke_external(&self)
 method	metal2vulkan-runtime::SharedEvent::set_signaled_value	pub fn set_signaled_value(&self, value: u64)
 method	metal2vulkan-runtime::SharedEvent::signaled_value	pub fn signaled_value(&self) -> u64
 method	metal2vulkan-runtime::SharedEvent::wait_until_signaled_value	pub fn wait_until_signaled_value(&self, value: u64, timeout: Duration) -> Result<bool, Error>
@@ -6611,10 +6661,15 @@ method	metal2vulkan-runtime::TextureSwizzleChannels::compose	pub fn compose(self
 method	metal2vulkan-runtime::TextureSwizzleChannels::is_default	pub fn is_default(self) -> bool
 method	metal2vulkan-runtime::TextureSwizzleChannels::new	pub fn new(red: TextureSwizzle, green: TextureSwizzle, blue: TextureSwizzle, alpha: TextureSwizzle) -> TextureSwizzleChannels
 method	metal2vulkan-runtime::VertexDescriptor::new	pub fn new() -> VertexDescriptor
+method	metal2vulkan-runtime::VertexDraws::draw_primitives	pub fn draw_primitives(&mut self, primitive: PrimitiveType, start: u32, count: u32) -> Result<(), Error>
+method	metal2vulkan-runtime::VertexDraws::draw_primitives_with_offsets	pub fn draw_primitives_with_offsets(&mut self, primitive: PrimitiveType, start: u32, count: u32, index: u32, stride: u32, draws: u32) -> Result<bool, Error>
+method	metal2vulkan-runtime::VertexDraws::set_vertex_buffer	pub fn set_vertex_buffer(&mut self, buffer: Option<&Buffer>, offset: u64, index: u32) -> Result<(), Error>
 method	metal2vulkan-runtime::VisibleFunctionTable::gpu_resource_id	pub fn gpu_resource_id(&self) -> u64
 method	metal2vulkan-runtime::VisibleFunctionTable::set_function	pub fn set_function(&self, function: Option<FunctionHandle>, index: u32) -> Result<(), Error>
 method	metal2vulkan-runtime::VisibleFunctionTable::set_functions	pub fn set_functions(&self, functions: &[Option<FunctionHandle>], first: u32) -> Result<(), Error>
 method	metal2vulkan-runtime::VisibleFunctionTableDescriptor::new	pub fn new(function_count: u64) -> VisibleFunctionTableDescriptor
+method	metal2vulkan-runtime::WeakSharedEvent::is_live	pub fn is_live(&self) -> bool
+method	metal2vulkan-runtime::WeakSharedEvent::upgrade	pub fn upgrade(&self, device: &Device) -> Option<SharedEvent>
 method	metal2vulkan-runtime::WorkGroupLimit::vulkan_name	pub fn vulkan_name(self, stage: Stage) -> &'static str
 method	metal2vulkan::Budget::standard	pub fn standard() -> Budget
 method	metal2vulkan::Budget::with_deadline	pub fn with_deadline(deadline: Option<Instant>) -> Budget
@@ -6924,6 +6979,8 @@ method	metal2vulkan::pipeline::ComputePipelineDescriptor::slot_writes	pub fn slo
 method	metal2vulkan::pipeline::ConvertedLayout::bits	pub fn bits(self) -> u32
 method	metal2vulkan::pipeline::ConvertedLayout::halved	pub fn halved(self) -> bool
 method	metal2vulkan::pipeline::ConvertedLayout::of	pub fn of(pf: PixelFormat) -> Option<ConvertedLayout>
+method	metal2vulkan::pipeline::DispatchExecution::header	pub fn header(records: u64, range: u64, first: u32, count: u32, maximum: u32) -> [u8; 32]
+method	metal2vulkan::pipeline::DispatchExecution::output	pub fn output(i: u32) -> u64
 method	metal2vulkan::pipeline::DynamicLibraries::is_empty	pub fn is_empty(&self) -> bool
 method	metal2vulkan::pipeline::DynamicLibraries::new	pub fn new() -> DynamicLibraries
 method	metal2vulkan::pipeline::DynamicLibraries::with_loaded	pub fn with_loaded(mut self, install_name: impl Into<String>, library: DynamicLibrary) -> DynamicLibraries
@@ -6945,6 +7002,8 @@ method	metal2vulkan::pipeline::GraphicsState::color_blend_attachments	pub fn col
 method	metal2vulkan::pipeline::GraphicsState::new	pub fn new(topology: vk::PrimitiveTopology, rasterization_samples: vk::SampleCountFlags) -> GraphicsState
 method	metal2vulkan::pipeline::HandleClass::sampler	pub fn sampler(use_: crate::metal::sampler::SamplerUse) -> HandleClass
 method	metal2vulkan::pipeline::HandleClass::sampler_use	pub fn sampler_use(self) -> Option<crate::metal::sampler::SamplerUse>
+method	metal2vulkan::pipeline::IndirectDispatchLayout::command	pub fn command(index: u32) -> u64
+method	metal2vulkan::pipeline::IndirectDispatchLayout::header	pub fn header(capacity: u32) -> [u8; Self::HEADER_BYTES as usize]
 method	metal2vulkan::pipeline::IndirectDrawLayout::bytes	pub fn bytes(self, capacity: u32) -> u64
 method	metal2vulkan::pipeline::IndirectDrawLayout::command	pub fn command(self, command: u32) -> u64
 method	metal2vulkan::pipeline::IndirectDrawLayout::control_point_indices	pub fn control_point_indices(self) -> u32
@@ -6954,6 +7013,8 @@ method	metal2vulkan::pipeline::IndirectDrawLayout::fragment_slot	pub fn fragment
 method	metal2vulkan::pipeline::IndirectDrawLayout::fragment_slots	pub fn fragment_slots(self) -> u32
 method	metal2vulkan::pipeline::IndirectDrawLayout::header	pub fn header(self, capacity: u32, reset_index_address: u64, nil_address: u64) -> [u8; Self::HEADER_BYTES as usize]
 method	metal2vulkan::pipeline::IndirectDrawLayout::index	pub fn index(self) -> u32
+method	metal2vulkan::pipeline::IndirectDrawLayout::inherited_header	pub fn inherited_header(capacity: u32, nil_address: u64) -> [u8; Self::HEADER_BYTES as usize]
+method	metal2vulkan::pipeline::IndirectDrawLayout::inherited_parameters	pub fn inherited_parameters(range: u64, records: u64) -> [u8; 16]
 method	metal2vulkan::pipeline::IndirectDrawLayout::new	pub fn new(vertex_slots: u32, fragment_slots: u32) -> Option<IndirectDrawLayout>
 method	metal2vulkan::pipeline::IndirectDrawLayout::patch_indices	pub fn patch_indices(self) -> u32
 method	metal2vulkan::pipeline::IndirectDrawLayout::plain_draw	pub fn plain_draw(self) -> u32
@@ -7276,6 +7337,7 @@ struct	metal2vulkan-runtime::DeviceLoss	#[derive(Clone, Debug, PartialEq, Eq)] p
 struct	metal2vulkan-runtime::DeviceOptions	#[derive(Clone, Default)] #[non_exhaustive] pub struct DeviceOptions
 struct	metal2vulkan-runtime::DispatchVariant	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct DispatchVariant
 struct	metal2vulkan-runtime::Event	#[derive(Clone)] pub struct Event
+struct	metal2vulkan-runtime::EventSignalVisibility	#[derive(Clone, Default)] pub struct EventSignalVisibility(Arc<SignalVisibility>)
 struct	metal2vulkan-runtime::Export	#[derive(Debug)] #[non_exhaustive] pub struct Export
 struct	metal2vulkan-runtime::FaultAddress	#[derive(Clone, Copy, PartialEq, Eq)] pub struct FaultAddress
 struct	metal2vulkan-runtime::FaultPlace	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct FaultPlace
@@ -7296,6 +7358,7 @@ struct	metal2vulkan-runtime::Instance	#[derive(Clone)] pub struct Instance
 struct	metal2vulkan-runtime::LenMakes	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] #[non_exhaustive] pub struct LenMakes
 struct	metal2vulkan-runtime::Library	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct Library(Arc<LibraryInner>)
 struct	metal2vulkan-runtime::LinkedFunction	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct LinkedFunction
+struct	metal2vulkan-runtime::LogicalParts	#[derive(Clone)] pub struct LogicalParts
 struct	metal2vulkan-runtime::LossTiming	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct LossTiming
 struct	metal2vulkan-runtime::MeshPipelineDescriptor	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct MeshPipelineDescriptor
 struct	metal2vulkan-runtime::Metrics	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] #[non_exhaustive] pub struct Metrics
@@ -7342,9 +7405,11 @@ struct	metal2vulkan-runtime::TextureSwizzleChannels	#[cfg_attr(feature = "serde"
 struct	metal2vulkan-runtime::Timed	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] #[non_exhaustive] pub struct Timed
 struct	metal2vulkan-runtime::VariantMake	#[derive(Clone, Copy, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct VariantMake
 struct	metal2vulkan-runtime::VertexDescriptor	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct VertexDescriptor
+struct	metal2vulkan-runtime::VertexDraws	pub struct VertexDraws<'a>
 struct	metal2vulkan-runtime::Viewport	#[derive(Clone, Copy, Debug, PartialEq)] pub struct Viewport
 struct	metal2vulkan-runtime::VisibleFunctionTable	#[derive(Clone)] pub struct VisibleFunctionTable
 struct	metal2vulkan-runtime::VisibleFunctionTableDescriptor	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)] #[non_exhaustive] pub struct VisibleFunctionTableDescriptor
+struct	metal2vulkan-runtime::WeakSharedEvent	pub struct WeakSharedEvent(Weak<EventInner>)
 struct	metal2vulkan-runtime::floor::BelowFloor	#[derive(Clone, Debug, PartialEq, Eq)] pub struct BelowFloor
 struct	metal2vulkan-runtime::floor::Capabilities	pub struct Capabilities
 struct	metal2vulkan-runtime::floor::DgcFeatures	#[derive(Clone, Copy)] #[repr(C)] pub struct DgcFeatures
@@ -7449,6 +7514,7 @@ struct	metal2vulkan::pipeline::ComputePipelineMetalInfo	#[cfg_attr(feature = "se
 struct	metal2vulkan::pipeline::ConvertedPlanes	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct ConvertedPlanes
 struct	metal2vulkan::pipeline::DescriptorBinding	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct DescriptorBinding
 struct	metal2vulkan::pipeline::DescriptorSetLayout	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct DescriptorSetLayout
+struct	metal2vulkan::pipeline::DispatchExecution	#[derive(Clone, Copy, Debug)] pub struct DispatchExecution
 struct	metal2vulkan::pipeline::DynamicLibraries	#[derive(Clone, Debug, Default, PartialEq, Eq)] #[non_exhaustive] pub struct DynamicLibraries
 struct	metal2vulkan::pipeline::EntryDescriptor	#[derive(Clone, Debug)] #[non_exhaustive] pub struct EntryDescriptor<'a>
 struct	metal2vulkan::pipeline::EntryPlan	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct EntryPlan
@@ -7460,6 +7526,7 @@ struct	metal2vulkan::pipeline::FunctionDescriptor	#[derive(Clone, Debug, Partial
 struct	metal2vulkan::pipeline::FunctionHandle	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct FunctionHandle(u32)
 struct	metal2vulkan::pipeline::GraphicsState	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct GraphicsState
 struct	metal2vulkan::pipeline::ImageHandleClass	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub struct ImageHandleClass
+struct	metal2vulkan::pipeline::IndirectDispatchLayout	#[derive(Clone, Copy, Debug)] pub struct IndirectDispatchLayout
 struct	metal2vulkan::pipeline::IndirectDrawLayout	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct IndirectDrawLayout
 struct	metal2vulkan::pipeline::LineBandState	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct LineBandState
 struct	metal2vulkan::pipeline::LinkedFunction	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct LinkedFunction
@@ -7540,6 +7607,7 @@ trait	metal2vulkan-air::graph::NodeId	pub trait NodeId: Copy + Eq + Ord + Hash +
 trait	metal2vulkan-air::ir::Idx	pub trait Idx: Copy + Eq + Ord + fmt::Debug
 trait	metal2vulkan-runtime::BlockMappings	pub trait BlockMappings: Send + Sync
 trait	metal2vulkan-runtime::RestoreFence	pub trait RestoreFence
+trait	metal2vulkan-runtime::SharedEventTimeline	pub trait SharedEventTimeline: Send + Sync
 trait	metal2vulkan::cache::PipelineArtifact	pub trait PipelineArtifact: Sized + Send + Sync
 trait-impl	metal2vulkan-air::error::Attachment impl fmt::Display	impl fmt::Display for Attachment
 trait-impl	metal2vulkan-air::error::DiagName impl fmt::Debug	impl fmt::Debug for DiagName
@@ -7710,6 +7778,9 @@ trait-item	metal2vulkan-runtime::BlockMappings::map	fn map(&self, allocation: &A
 trait-item	metal2vulkan-runtime::BlockMappings::unmap	fn unmap(&self, allocation: AllocationId)
 trait-item	metal2vulkan-runtime::RestoreFence::after	fn after(&mut self)
 trait-item	metal2vulkan-runtime::RestoreFence::before	fn before(&mut self) -> Result<(), &'static str>
+trait-item	metal2vulkan-runtime::SharedEventTimeline::publish	fn publish(&self, value: u64) -> std::io::Result<()>
+trait-item	metal2vulkan-runtime::SharedEventTimeline::value	fn value(&self) -> u64
+trait-item	metal2vulkan-runtime::SharedEventTimeline::wait	fn wait(&self, target: u64, timeout: Duration) -> Option<bool>
 trait-item	metal2vulkan::cache::PipelineArtifact::from_bytes	fn from_bytes(bytes: &[u8], device: &Device) -> Result<Self, ArtifactError>
 trait-item	metal2vulkan::cache::PipelineArtifact::from_bytes_for_key	fn from_bytes_for_key(bytes: &[u8], key: &PipelineKey, device: &Device) -> Result<Self, ArtifactError>
 trait-item	metal2vulkan::cache::PipelineArtifact::key	fn key(&self) -> &PipelineKey
@@ -8924,6 +8995,7 @@ variant	metal2vulkan-runtime::IndirectCommandsKind::BindCount	BindCount
 variant	metal2vulkan-runtime::IndirectCommandsKind::Capacity	Capacity
 variant	metal2vulkan-runtime::IndirectCommandsKind::CommandPipelines	CommandPipelines
 variant	metal2vulkan-runtime::IndirectCommandsKind::CommandTypes	CommandTypes { types: IndirectCommandType }
+variant	metal2vulkan-runtime::IndirectCommandsKind::ComputeBindings	ComputeBindings
 variant	metal2vulkan-runtime::IndirectCommandsKind::ComputeCommands	ComputeCommands
 variant	metal2vulkan-runtime::IndirectCommandsKind::DrawInput	DrawInput
 variant	metal2vulkan-runtime::IndirectCommandsKind::Extension	Extension
@@ -8969,6 +9041,8 @@ variant	metal2vulkan-runtime::Limit::ThreadgroupThreads	ThreadgroupThreads { siz
 variant	metal2vulkan-runtime::LoadAction::Clear	Clear
 variant	metal2vulkan-runtime::LoadAction::DontCare	DontCare
 variant	metal2vulkan-runtime::LoadAction::Load	Load
+variant	metal2vulkan-runtime::LogicalPartEnd::Last	Last
+variant	metal2vulkan-runtime::LogicalPartEnd::More	More
 variant	metal2vulkan-runtime::MemoryClass::Private	Private
 variant	metal2vulkan-runtime::MemoryClass::Shared	Shared
 variant	metal2vulkan-runtime::MultisampleDepthResolveFilter::Max	Max
@@ -9119,6 +9193,8 @@ variant	metal2vulkan-runtime::Refusal::CommandRange	CommandRange
 variant	metal2vulkan-runtime::Refusal::Committed	Committed
 variant	metal2vulkan-runtime::Refusal::ControlPointIndexBufferOffset	ControlPointIndexBufferOffset { offset: u64, index_size: u64 }
 variant	metal2vulkan-runtime::Refusal::DefaultSamplePositions	DefaultSamplePositions { count: u32 }
+variant	metal2vulkan-runtime::Refusal::DispatchInRender	DispatchInRender
+variant	metal2vulkan-runtime::Refusal::DrawInCompute	DrawInCompute
 variant	metal2vulkan-runtime::Refusal::DrawableAcquired	DrawableAcquired
 variant	metal2vulkan-runtime::Refusal::DrawableDescriptor	DrawableDescriptor
 variant	metal2vulkan-runtime::Refusal::DrawableFormat	DrawableFormat { pixel_format: PixelFormat, held: i32, swapchain: i32 }
@@ -9139,6 +9215,7 @@ variant	metal2vulkan-runtime::Refusal::IndicesGranted	IndicesGranted { class: In
 variant	metal2vulkan-runtime::Refusal::IndicesNotGranted	IndicesNotGranted { class: IndexClass, index: u32 }
 variant	metal2vulkan-runtime::Refusal::IndirectArgumentsPastEnd	IndirectArgumentsPastEnd { offset: u64, length: u64, needed: u64 }
 variant	metal2vulkan-runtime::Refusal::IndirectOffset	IndirectOffset { offset: u64, length: u64 }
+variant	metal2vulkan-runtime::Refusal::LogicalPart	LogicalPart
 variant	metal2vulkan-runtime::Refusal::ManagedBlockPrivate	ManagedBlockPrivate { block: BlockId }
 variant	metal2vulkan-runtime::Refusal::ManagedCopyExported	ManagedCopyExported { block: BlockId }
 variant	metal2vulkan-runtime::Refusal::ManagedCopyMissing	ManagedCopyMissing
@@ -10494,6 +10571,7 @@ variant	metal2vulkan::pipeline::Mechanism::Variant	Variant
 variant	metal2vulkan::pipeline::NumberedSampler::Constexpr	Constexpr([u64; 2])
 variant	metal2vulkan::pipeline::NumberedSampler::Read	Read
 variant	metal2vulkan::pipeline::NumberedSampler::Write	Write
+variant	metal2vulkan::pipeline::OwnKernel::DispatchExecution	DispatchExecution
 variant	metal2vulkan::pipeline::OwnKernel::ExecutionCounts	ExecutionCounts
 variant	metal2vulkan::pipeline::OwnKernel::SamplesToBytes	SamplesToBytes { aspect: SampleAspect, arrayed: bool }
 variant	metal2vulkan::pipeline::OwnKernel::VisibilityResults	VisibilityResults
@@ -10600,6 +10678,8 @@ variant	metal2vulkan::pipeline::PushField::ControlPointIndexAddress	ControlPoint
 variant	metal2vulkan::pipeline::PushField::DepthClampRange	DepthClampRange
 variant	metal2vulkan::pipeline::PushField::DepthRangeFold	DepthRangeFold
 variant	metal2vulkan::pipeline::PushField::DispatchRegion	DispatchRegion
+variant	metal2vulkan::pipeline::PushField::DrawBufferStride	DrawBufferStride(SlotRef)
+variant	metal2vulkan::pipeline::PushField::DrawBufferWord	DrawBufferWord(SlotRef)
 variant	metal2vulkan::pipeline::PushField::FetchedColor	FetchedColor { color: u32, texels: SampledType }
 variant	metal2vulkan::pipeline::PushField::FetchedPlane	FetchedPlane { color: u32 }
 variant	metal2vulkan::pipeline::PushField::GroupCountsAddress	GroupCountsAddress
@@ -10626,6 +10706,7 @@ variant	metal2vulkan::pipeline::PushField::TessellationFactorAddress	Tessellatio
 variant	metal2vulkan::pipeline::PushField::TessellationFactorInstanceStride	TessellationFactorInstanceStride
 variant	metal2vulkan::pipeline::PushField::TessellationFactorOffset	TessellationFactorOffset
 variant	metal2vulkan::pipeline::PushField::TessellationFactorScale	TessellationFactorScale
+variant	metal2vulkan::pipeline::PushField::TextureExtent	TextureExtent(SlotRef)
 variant	metal2vulkan::pipeline::PushField::TextureIntegerChannels	TextureIntegerChannels(SlotRef)
 variant	metal2vulkan::pipeline::PushField::TextureLevelBase	TextureLevelBase(SlotRef)
 variant	metal2vulkan::pipeline::PushField::TextureLevels	TextureLevels(SlotRef)
@@ -10721,6 +10802,7 @@ variant	metal2vulkan::pipeline::SpecKey::ImageblockHeight	ImageblockHeight
 variant	metal2vulkan::pipeline::SpecKey::ImageblockWidth	ImageblockWidth
 variant	metal2vulkan::pipeline::SpecKey::LocalSize	LocalSize(Axis)
 variant	metal2vulkan::pipeline::SpecKey::MultiRegion	MultiRegion
+variant	metal2vulkan::pipeline::SpecKey::NoExtendedRangeSlots	NoExtendedRangeSlots
 variant	metal2vulkan::pipeline::SpecKey::ObjectFlatLocalSize	ObjectFlatLocalSize
 variant	metal2vulkan::pipeline::SpecKey::ObjectLocalSize	ObjectLocalSize(Axis)
 variant	metal2vulkan::pipeline::SpecKey::ObjectMultiRegion	ObjectMultiRegion

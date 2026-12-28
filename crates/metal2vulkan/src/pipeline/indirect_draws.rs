@@ -2,8 +2,9 @@
 //! the identity
 //! domains: what a kernel's encoding writes (the lowering of `render_command`'s setters, draws and
 //! reset) and what a consumer's execution reads, one `VkIndirectCommandsLayoutEXT` sequence per
-//! command. Every kind of buffer takes the same records, so an encoding writes one shape whatever
-//! buffer it reaches.
+//! command for draws with their own bindings. Inherited triangles use the same fields with no
+//! slots and a zero reset address ([`IndirectDrawLayout::inherited_header`]). They execute both
+//! draw kinds in the plain stream and read the index token in the vertex shader.
 //!
 //! The buffer's memory starts with a header of [`IndirectDrawLayout::HEADER_BYTES`]: its capacity, the vertex and the
 //! fragment buffer slots each command holds, the stride (a `u32` each), the index address a reset
@@ -45,6 +46,31 @@ pub struct IndirectDrawLayout {
 }
 
 impl IndirectDrawLayout {
+    /// Sequence marker for inherited draws. A generated sequence never reaches this
+    /// value: a nonempty u32 command count has last index at most u32::MAX - 1.
+    pub const INHERITED_SEQUENCE: u32 = u32::MAX;
+
+    /// Records without per-command slots. A zero reset index address chooses the
+    /// inherited format: no index buffer is bound. An indexed draw additionally
+    /// writes a non-indexed draw at `plain_draw()` with first vertex zero. The
+    /// vertex function fetches the index from the token and adds the base vertex.
+    pub fn inherited_header(capacity: u32, nil_address: u64) -> [u8; Self::HEADER_BYTES as usize] {
+        Self::new(0, 0)
+            .expect("zero slots")
+            .header(capacity, 0, nil_address)
+    }
+
+    /// Push the address of these words at `IndirectRange`, `INHERITED_SEQUENCE` at
+    /// `IndirectSequence` and the first command index at `IndirectBase`. The two
+    /// addresses point to a pair of u32s (location and length) and to the header.
+    /// Draw at `plain_draw()` with the zero-slot stride and shader draw parameters.
+    pub fn inherited_parameters(range: u64, records: u64) -> [u8; 16] {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&range.to_le_bytes());
+        bytes[8..].copy_from_slice(&records.to_le_bytes());
+        bytes
+    }
+
     /// The header's bytes: the capacity at [`Self::CAPACITY_AT`], the vertex slots at
     /// [`Self::VERTEX_SLOTS_AT`], the fragment slots at [`Self::FRAGMENT_SLOTS_AT`], the stride at [`Self::STRIDE_AT`]
     /// (a `u32` each), the reset index address at [`Self::RESET_INDEX_AT`] and the nil buffer's
@@ -146,8 +172,7 @@ impl IndirectDrawLayout {
     }
 
     /// The offset in a command of a plain draw's `VkDrawIndirectCommand`, past the indexed draw's
-    /// arguments: a place of its own, so that one command is a draw of one kind ([`Self::draw`]'s
-    /// count 0 under a plain draw, and this one's under any other).
+    /// arguments. Also the indirect arguments of an inherited indexed draw.
     pub fn plain_draw(self) -> u32 {
         self.index() + 48
     }

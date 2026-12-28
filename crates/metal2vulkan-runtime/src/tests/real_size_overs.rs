@@ -39,6 +39,9 @@
 //!   clear, then of the pattern. Each cell's name says how the device reads its attachment, through
 //!   the feedback loop or through copies into a shadow, with the pass's
 //!   `Metrics::attachment_loop_reads` and `Metrics::attachment_read_copies`.
+//! - `a_render_target_over_a_buffer_samples_other_pixels_after_a_barrier`: a Shared buffer's
+//!   render target samples its left half into its right half, after a clear, or after loading the
+//!   buffer and drawing a pattern with a barrier. The texture and original padded buffer agree.
 //! - `every_device_copies_out_a_real_size_float_picture_every_texel`: an `RGBA16Float` texture at
 //!   3840x2160, written whole by a blit of the complement, then by a render pass that loads it and
 //!   draws the float pattern over it, and again by a kernel, each time copied out whole by a blit
@@ -119,8 +122,8 @@ pub(crate) mod on_device {
         CommandQueue, ComputePipelineState, Device, DispatchType, Error, FunctionDescriptor,
         IndexClass, Library, LoadAction, MemoryClass, PixelFormat, PrimitiveType,
         RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState, SamplerState,
-        StageSource, StorageMode, Texture, TextureDescriptor, TexturePlace, TextureType,
-        TextureUsage,
+        ScissorRect, StageSource, StorageMode, Texture, TextureDescriptor, TexturePlace,
+        TextureType, TextureUsage,
     };
     use ash::vk;
     use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
@@ -262,7 +265,9 @@ entry:
   %pinv = getelementptr inbounds <4 x float>, ptr addrspace(2) %p, i64 1
   %inv4 = load <4 x float>, ptr addrspace(2) %pinv, align 16
   %inv = shufflevector <4 x float> %inv4, <4 x float> poison, <2 x i32> <i32 0, i32 1>
-  %uv = fmul <2 x float> %xy, %inv
+  %scaled = fmul <2 x float> %xy, %inv
+  %shift = shufflevector <4 x float> %inv4, <4 x float> poison, <2 x i32> <i32 2, i32 3>
+  %uv = fadd <2 x float> %scaled, %shift
   %r = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %smp, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
   %v = extractvalue { <4 x float>, i8 } %r, 0
   %s = load <4 x float>, ptr addrspace(2) %p, align 16
@@ -877,15 +882,20 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
             return format!("copied for {:?}", copy.kind.cause);
         }
         let color = vk::ImageSubresource {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
+            aspect_mask: texture.buffer_plane_aspect(),
             mip_level: 0,
             array_layer: 0,
         };
         // SAFETY: the texture's image, linear, of one level and layer of a colour format.
         let layout =
             unsafe { (device.core().device).get_image_subresource_layout(texture.image(), color) };
+        let tiling = if color.aspect_mask == vk::ImageAspectFlags::MEMORY_PLANE_0_EXT {
+            "explicit"
+        } else {
+            "native"
+        };
         format!(
-            "in place, row pitch {} offset {}",
+            "in place, {tiling} row pitch {} offset {}",
             layout.row_pitch, layout.offset
         )
     }
@@ -1040,11 +1050,12 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
         sampler: &'a SamplerState,
         constants: Vec<u8>,
         clear: ClearColor,
+        scissors: Option<[ScissorRect; 2]>,
     }
 
     impl Looping<'_> {
         /// One pass over `texture`: cleared, or loaded and drawn the pattern over, then, after a
-        /// memory barrier, `loop_fragment` over the whole of it, sampling `texture` itself.
+        /// memory barrier, `loop_fragment` sampling `texture` itself.
         fn pass(
             &self,
             name: &str,
@@ -1063,11 +1074,17 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
             let command_buffer = queue.command_buffer().map_err(said)?;
             let mut encoder = (command_buffer.render_command_encoder(&pass)).map_err(said)?;
             if !cleared {
+                if let Some([pattern, _]) = self.scissors {
+                    encoder.set_scissor_rect(pattern);
+                }
                 encoder
                     .set_render_pipeline_state(&self.pattern)
                     .map_err(said)?;
                 (encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)).map_err(said)?;
                 encoder.memory_barrier().map_err(said)?;
+            }
+            if let Some([_, looping]) = self.scissors {
+                encoder.set_scissor_rect(looping);
             }
             encoder
                 .set_render_pipeline_state(&self.looping)
@@ -1150,6 +1167,7 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
                     .flat_map(f32::to_le_bytes)
                     .collect(),
                     clear: ClearColor::new(clear[0], clear[1], clear[2], clear[3]),
+                    scissors: None,
                 };
                 for after in ["a clear", "a draw of the pattern"] {
                     let cleared = after == "a clear";
@@ -1188,6 +1206,148 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
                 }
             }
             cells.all_exact();
+        });
+    }
+
+    /// A feedback draw writes the right half from the left half, so fragments never write
+    /// the texels they or their neighbors sample. The left half has both GPU-written rows and
+    /// rows loaded from the buffer. All texels must reach the buffer at its original pitch,
+    /// with the padding left alone.
+    #[test]
+    fn a_render_target_over_a_buffer_samples_other_pixels_after_a_barrier() {
+        let Some(libraries) = libraries() else {
+            return;
+        };
+        each_device(Label::AttachmentReadOverBuffer, |name, _, device| {
+            let reading = Reading::new(name, &device, &libraries);
+            let own = &libraries.1;
+            let texels = Texels::Bgra8;
+            let format = texels.format();
+            let width = 20;
+            let height = 16;
+            let alignment = device
+                .minimum_linear_texture_alignment(format)
+                .expect("linear alignment");
+            let shape = Shape {
+                what: "render target over a Shared buffer",
+                texels,
+                size: [width, height],
+                offset: 65_536,
+                row: u64::from(width * texels.texel()).next_multiple_of(alignment),
+                usage: TextureUsage::RENDER_TARGET | READ,
+            };
+            let index = IndexClass::Texture.range().start;
+            device
+                .grant_indices(IndexClass::Texture, index, 1)
+                .expect("a texture grant");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let mut d = TextureDescriptor::new(TextureType::Type2D, format, width, height);
+            d.usage = shape.usage;
+            let seed = shape.memory(true);
+            let (buffer, under) =
+                under(name, &device, Memory::Shared, seed.len() as u64).expect("a Shared buffer");
+            let texture = buffer
+                .new_texture(&d, Some(index), shape.offset, shape.row)
+                .expect("a texture");
+            assert!(texture.attachment_reads(), "{name}: attachment reads");
+            let copied = texture.copied_over().is_some();
+            let draw = Looping {
+                pattern: drawing(name, &device, own, pattern_fragment(texels), format),
+                looping: drawing(name, &device, own, "loop_fragment", format),
+                sampler: &reading.readers.sampler,
+                constants: [
+                    1.0_f32,
+                    1.0,
+                    1.0,
+                    1.0,
+                    1.0 / width as f32,
+                    1.0 / height as f32,
+                    -0.5,
+                    0.0,
+                ]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+                clear: ClearColor::new(0.0, 0.0, 0.0, 0.0),
+                scissors: Some([
+                    ScissorRect {
+                        x: 0,
+                        y: 0,
+                        width: u64::from(width / 2),
+                        height: u64::from(height / 2),
+                    },
+                    ScissorRect {
+                        x: u64::from(width / 2),
+                        y: 0,
+                        width: u64::from(width / 2),
+                        height: u64::from(height),
+                    },
+                ]),
+            };
+            let counters = device.counters();
+            let mut cells = Cells::new(name);
+            for cleared in [true, false] {
+                under.write(&seed);
+                let before = counters.metrics();
+                draw.pass(name, &queue, &texture, cleared)
+                    .expect("a feedback pass");
+                let after = counters.metrics();
+                assert_eq!(
+                    (
+                        after.attachment_loop_reads - before.attachment_loop_reads,
+                        after.attachment_read_copies - before.attachment_read_copies
+                    ),
+                    if texture.looped() { (1, 0) } else { (0, 1) },
+                    "{name}: feedback or shadow",
+                );
+                assert_eq!(
+                    after.over_copies > before.over_copies,
+                    copied,
+                    "{name}: copies"
+                );
+                let expected = shape.each(|x, y| {
+                    let right = x >= width / 2;
+                    let channels = if cleared {
+                        [if right { 255 } else { 0 }; 4]
+                    } else {
+                        let source_x = if right { x - width / 2 } else { x };
+                        texels.channels(source_x, y, (y >= height / 2) ^ right)
+                    };
+                    texels.bytes(channels)
+                });
+                let mut memory = vec![PAD; seed.len()];
+                let tight_row = (width * texels.texel()) as usize;
+                for (y, row) in expected.chunks_exact(tight_row).enumerate() {
+                    let at = shape.offset as usize + y * shape.row as usize;
+                    memory[at..at + tight_row].copy_from_slice(row);
+                }
+                let how = if cleared {
+                    "after a clear"
+                } else {
+                    "after a load and barrier"
+                };
+                cells.check(
+                    &format!("{how}: the original buffer"),
+                    Ok(under.read(memory.len())),
+                    &memory,
+                    (1, shape.row as u32),
+                );
+                cells.check(
+                    &format!("{how}: the texture"),
+                    copy_out(
+                        name,
+                        (&device, &queue),
+                        (&texture, shape.size),
+                        texels.texel(),
+                        &expected,
+                    ),
+                    &expected,
+                    (texels.texel() as usize, width),
+                );
+            }
+            cells.all_exact();
+            drop((texture, buffer));
+            under.release(&device);
         });
     }
 

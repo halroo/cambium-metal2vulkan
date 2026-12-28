@@ -1124,7 +1124,7 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
         .iter()
         .map(|&b| crate::lower::stage_io::fetch::slot(stage, b))
         .collect();
-    if cx.inputs.flat_grid || cx.inputs.folded_groups {
+    if cx.inputs.flat_grid || cx.inputs.folded_groups || cx.inputs.indirect_threadgroups {
         plan_regions(cx, &sources)?;
     }
     // A kernel on a device that binds its buffer arguments reaches each through its storage view,
@@ -1313,6 +1313,7 @@ fn place_slots(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<Vec<Option<SlotCh
         uniform_buffers: u32::try_from(uniform).unwrap_or(u32::MAX),
         ..DescriptorCounts::default()
     });
+    crate::lower::stage_io::plan_draw_word(cx);
     let window = (crate::lower::push::base(cx), p.push_window());
     cx.families.access.argument_table = table::spills(stage, window, &cx.push);
     // A function whose fields spill, of any stage, reads them from a parameter block whose address

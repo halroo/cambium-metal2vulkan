@@ -556,6 +556,16 @@ pub(crate) enum Own {
         handle: crate::ExportHandle,
         bytes: u64,
     },
+    /// A host-coherent Shared allocation exported by handle ([`export_shared`]), mapped in place
+    /// with device addresses and non-dedicated so buffers and linear images bind inside it.
+    SharedExport { bytes: u64 },
+    /// A sub-range claim over a Shared block (`Block::slice`), holding the parent block until all
+    /// GPU work over the slice retires before running its release callback.
+    SubRange {
+        root: BlockId,
+        /// Its first byte relative to the root block, independent of the allocation's base.
+        offset: u64,
+    },
     /// An exported surface's buffer ([`crate::Surface::buffer`]): on one more import of its
     /// dma-buf, an allocation of its own (`import`), or on the opaque handle's one allocation,
     /// which the block under it holds and frees ([`surface_view`]).
@@ -732,12 +742,8 @@ pub(crate) struct Block {
     /// memory, which its planes alias and which a part hands over whole
     /// (`crate::handed::Aliases`). `None` for every other block.
     pub(crate) aliases: Option<Arc<crate::handed::Aliases>>,
-    /// Of a dma-buf's one import (`crate::Device::import_dma_buf`) on a device that may lay a
-    /// texture over it as an explicit `DRM_FORMAT_MOD_LINEAR` image (the foreign queue family and
-    /// the modifier extension): a duplicate of the dma-buf's fd, the block's own, from which each
-    /// such texture's own import of the dma-buf is made (`crate::texture`'s `Bind::InPlace`).
-    /// Closed with the block, once the consumer's hold, its buffers and the textures over them
-    /// are gone. `None` for every other block.
+    /// A single dma-buf import's fallback for explicit modifier images on devices that
+    /// cannot re-export the allocation. The duplicate is closed with the block.
     #[cfg(unix)]
     pub(crate) dma_buf: Option<std::os::fd::OwnedFd>,
 }
@@ -811,6 +817,26 @@ impl Block {
             dma_buf: None,
         }
     }
+    /// A sub-range view over `under`, whose `release` runs once GPU work over this slice retires.
+    pub(crate) fn sub_range(
+        memory: Memory,
+        core: Arc<Core>,
+        under: Arc<Block>,
+        release: Option<Release>,
+    ) -> Block {
+        Block {
+            memory,
+            core,
+            release: Mutex::new(release),
+            _under: Some(under),
+            _chunks: Vec::new(),
+            unseen_writers: AtomicBool::new(false),
+            aliases: None,
+            #[cfg(unix)]
+            dma_buf: None,
+            addressed: None,
+        }
+    }
 }
 
 /// Notes an imported or exported block's allocation of its own, or an exported surface's buffer,
@@ -819,9 +845,10 @@ impl Block {
 /// import over several dma-bufs, which has no buffer, are not.
 fn note(core: &Core, memory: &Memory) {
     let kind = match memory.own {
-        None => return,
+        None | Some(Own::SubRange { .. }) => return,
         Some(Own::Import { .. }) => RangeKind::Import,
         Some(Own::Export { .. }) => RangeKind::Export(memory.id),
+        Some(Own::SharedExport { .. }) => RangeKind::Allocation(memory.allocation, memory.class),
         Some(Own::Surface { .. }) => RangeKind::Surface,
         #[cfg(unix)]
         Some(Own::Sparse { .. }) => RangeKind::Sparse,
@@ -4276,6 +4303,154 @@ pub(crate) unsafe fn export(
     Ok((memory, needs.size))
 }
 
+/// Makes a host-coherent, mapped `MemoryClass::Shared` block exportable as `handle`, without a
+/// dedicated allocation so buffers and linear images can bind inside it.
+pub(crate) unsafe fn export_shared(
+    core: &Core,
+    len: u64,
+    handle: crate::ExportHandle,
+) -> Result<(Memory, u64), Error> {
+    let device = &core.device;
+    let handle_type = handle.vk();
+    let len = round(len, GRANULE, core.max_block_len)?;
+    let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type);
+    let info = vk::BufferCreateInfo::default()
+        .size(len)
+        .usage(floor::BUFFER_USAGE)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .push_next(&mut external);
+    // SAFETY: `len` is at most `maxBufferSize` (`round`), and the buffers export `handle`.
+    let buffer =
+        unsafe { device.create_buffer(&info, None) }.map_err(Error::vulkan("vkCreateBuffer"))?;
+    let destroy = || {
+        // SAFETY: nothing uses the buffer.
+        unsafe { device.destroy_buffer(buffer, None) }
+    };
+    let mut dedicated = vk::MemoryDedicatedRequirements::default();
+    let mut req2 = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+    let of = vk::BufferMemoryRequirementsInfo2::default().buffer(buffer);
+    // SAFETY: the buffer is live.
+    unsafe { device.get_buffer_memory_requirements2(&of, &mut req2) };
+    let needs = req2.memory_requirements;
+    let index = core.memory_type(MemoryClass::Shared);
+    if dedicated.requires_dedicated_allocation != vk::FALSE
+        || needs.memory_type_bits & (1 << index) == 0
+    {
+        destroy();
+        return Err(Error::Limit(Limit::ExportType {
+            handle,
+            listed: Some(needs.memory_type_bits),
+        }));
+    }
+    let alloc_size = needs.size.max(len);
+    let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle_type);
+    let mut flags =
+        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+    let info = vk::MemoryAllocateInfo::default()
+        .allocation_size(alloc_size)
+        .memory_type_index(index)
+        .push_next(&mut export)
+        .push_next(&mut flags);
+    let started = crate::host_time();
+    // SAFETY: valid non-dedicated allocation in the buffer's listed host-visible Shared type.
+    let memory =
+        match unsafe { allocate(device, &core.counters, core.max_allocations, &info, None) } {
+            Ok(memory) => memory,
+            Err(error) => {
+                destroy();
+                return Err(error);
+            }
+        };
+    let nanos = crate::host_time() - started;
+    (core.counters).timed(Part::ExportAllocation, alloc_size, nanos, true);
+    let undo = |error: Error| {
+        // SAFETY: nothing uses the buffer or the memory.
+        unsafe {
+            device.destroy_buffer(buffer, None);
+            device.free_memory(memory, None);
+        }
+        core.counters.fall(Gauge::Blocks);
+        error
+    };
+    // SAFETY: the memory is at least `needs.size`, non-dedicated, and of a type the buffer lists.
+    if let Err(result) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+        return Err(undo(Error::Vulkan {
+            call: "vkBindBufferMemory",
+            result,
+        }));
+    }
+    // SAFETY: `index` is `MemoryClass::Shared` (`HOST_VISIBLE`), not yet mapped.
+    let pointer =
+        unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+            .map_err(|result| {
+                undo(Error::Vulkan {
+                    call: "vkMapMemory",
+                    result,
+                })
+            })?;
+    let Some(mapping) = NonNull::new(pointer.cast::<u8>()).map(Mapping) else {
+        return Err(undo(Error::Vulkan {
+            call: "vkMapMemory",
+            result: vk::Result::ERROR_MEMORY_MAP_FAILED,
+        }));
+    };
+    let (id, allocation) = core.pool.own_numbers();
+    let addr_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+    // SAFETY: the buffer has device-address usage and is bound.
+    let address = unsafe { device.get_buffer_device_address(&addr_info) };
+    core.counters.exported(alloc_size);
+    let memory = Memory {
+        id,
+        class: MemoryClass::Shared,
+        len,
+        allocation,
+        memory,
+        base: 0,
+        buffer,
+        address,
+        mapping: Some(mapping),
+        device_local: core.device_local & (1 << index) != 0,
+        spilled: false,
+        own: Some(Own::SharedExport { bytes: alloc_size }),
+    };
+    Ok((memory, alloc_size))
+}
+
+/// Creates a zero-allocation sub-range `Memory` descriptor over `under`.
+pub(crate) fn slice_memory(
+    core: &Core,
+    under: &Memory,
+    offset: u64,
+    len: u64,
+) -> Result<Memory, Error> {
+    let (id, _) = core.pool.own_numbers();
+    let mapping = under.mapping.map(|base| {
+        // SAFETY: `offset + len <= under.len` was checked by `Block::slice`.
+        Mapping::new(unsafe { base.at(offset) })
+    });
+    let (root, root_offset) = match under.own {
+        Some(Own::SubRange { root, offset }) => (root, offset),
+        _ => (under.id, 0),
+    };
+    Ok(Memory {
+        id,
+        class: under.class,
+        len,
+        allocation: under.allocation,
+        memory: under.memory,
+        base: under.base + offset,
+        buffer: under.buffer,
+        address: under.address + offset,
+        mapping,
+        device_local: under.device_local,
+        spilled: under.spilled,
+        own: Some(Own::SubRange {
+            root,
+            offset: root_offset + offset,
+        }),
+    })
+}
+
 /// Makes a surface's allocation in place ([`crate::surface`]): `len` bytes rounded up to 64 KiB
 /// of memory type `index`, exportable as `handle`, with device addresses, counted against the
 /// device's allocations ([`allocate`]), and its numbers: an opaque handle's, dedicated to nothing,
@@ -4434,6 +4609,12 @@ pub(crate) unsafe fn surface_view(
 /// buffer alone, its bind complete ([`bound`]), and of each of its chunks, the memory alone, the
 /// last one's release after it. The submissions made during the `vkFreeMemory` are counted.
 fn free_own(core: &Core, memory: &Memory, release: Option<Release>) {
+    if matches!(memory.own, Some(Own::SubRange { .. })) {
+        if let Some(release) = release {
+            release();
+        }
+        return;
+    }
     (core.spans).freed(memory.buffer, core.pool.in_flight(), None);
     match memory.own {
         // An import over several dma-bufs' buffer: its bind, the one use of it no command buffer
@@ -4462,11 +4643,19 @@ fn free_own(core: &Core, memory: &Memory, release: Option<Release>) {
         core.counters.fall(Gauge::SurfaceBuffers);
         return;
     }
+    if matches!(memory.own, Some(Own::SharedExport { .. })) {
+        // Only a Shared export owns a vkMapMemory mapping here. A host import's mapping is the
+        // consumer's pointer, which was never mapped through Vulkan.
+        // SAFETY: the export was mapped, and no consumer accesses it after its slices retired.
+        unsafe { core.device.unmap_memory(memory.memory) };
+    }
     // SAFETY: as above; nothing else is bound to the memory.
     unsafe { free(&core.device, memory.memory) };
     core.counters.fall(Gauge::Blocks);
     match memory.own {
-        Some(Own::Export { bytes, .. }) => core.counters.export_freed(bytes),
+        Some(Own::Export { bytes, .. } | Own::SharedExport { bytes }) => {
+            core.counters.export_freed(bytes);
+        }
         Some(Own::Surface { .. }) => {
             core.counters.fall(Gauge::SurfaceBuffers);
             #[cfg(unix)]

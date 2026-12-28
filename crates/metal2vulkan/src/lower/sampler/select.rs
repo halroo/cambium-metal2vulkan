@@ -7,8 +7,7 @@ use crate::air::ir::{BinOp, Const, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::Meter;
 use crate::device::requirements::{VkFeature, VkLimit};
 use crate::error::{
-    ArgumentBufferCause, Capability, Error, Feature, InternalError, InternalKind, LowerFamily,
-    Unsupported,
+    Capability, Error, Feature, InternalError, InternalKind, LowerFamily, Unsupported,
 };
 use crate::lower::access::handle::HandleTarget;
 use crate::lower::select::SelectCx;
@@ -22,7 +21,7 @@ use crate::pipeline::sym::{ImageAccess, SamplerRef, SlotClass, SlotRef, Stage};
 
 use super::{
     BiasReach, BindingKey, CubeFootprint, HeapKey, HeapSamplerKey, Lod, MinLevel, Offset, Pixel,
-    PixelPosition, SampleOp, Sampling, Source,
+    PixelPosition, SampleOp, Sampling, SlotHeapSamplerKey, Source,
 };
 
 fn refuse() -> Error {
@@ -291,12 +290,47 @@ pub fn select_sampling(
     if texture == HandleTarget::One(Candidate::Absent) {
         return AbsentArgument::select(cx, at, inst);
     }
-    // A static texture sampled through an argument buffer's sampler would pair the slot's own
-    // image with the heap sampler; it is not implemented.
-    if crate::lower::access::handle::heap_sampler_target(cx, smp)?.is_some() {
-        return Err(
-            Unsupported::argument_buffer(ArgumentBufferCause::HeapSamplerOnSlotTexture).into(),
-        );
+    // A static texture sampled through an argument buffer's sampler pairs the slot's identity
+    // image with the heap sampler's element in the set-1 sampler array of the use.
+    if let Some(h) = crate::lower::access::handle::heap_sampler_target(cx, smp)? {
+        if matches!(texture, HandleTarget::Null) {
+            return Ok(TextureStrategy::Switch(Box::new(Switch {
+                handles: Vec::new(),
+                arms: Vec::new(),
+                null: NullArm::Zero(cx.lowered_repr(Value::Inst(at), inst.ty)?),
+                prelude: Prelude::Nothing,
+            })));
+        }
+        if !texture.switched() {
+            let HandleTarget::One(Candidate::Texture(index)) = texture else {
+                return Err(cx.invariant("a sampling operand of the wrong class"));
+            };
+            return select_slot(cx, call, index, SamplerArg::Heap(h), None);
+        }
+        let (tex_handle, textures) = split(texture);
+        let (hoist, queries) = tangled(cx, &ops, textures.len())?;
+        let mut arms = Vec::with_capacity(textures.len());
+        for tc in &textures {
+            let one = match *tc {
+                Candidate::Texture(index) => {
+                    select_slot(cx, call, index, SamplerArg::Heap(h), Some(hoist.is_some()))?
+                }
+                Candidate::Absent => AbsentArgument::select(cx, at, inst)?,
+                _ => return Err(cx.invariant("a texture operand with a sampler candidate")),
+            };
+            let mut lits = Vec::with_capacity(1);
+            if tex_handle.is_some() {
+                lits.push(tc.handle());
+            }
+            arms.push((lits, one));
+        }
+        let prelude = prelude(cx, (hoist, queries), &arms, &ops, &[])?;
+        return Ok(TextureStrategy::Switch(Box::new(Switch {
+            handles: tex_handle.into_iter().collect(),
+            arms,
+            null: NullArm::Zero(cx.lowered_repr(Value::Inst(at), inst.ty)?),
+            prelude,
+        })));
     }
     let sampler = crate::lower::access::handle::sampler_target(cx, smp, m)?;
     // A sampling through the absent sampler is the absent read too.
@@ -721,7 +755,10 @@ fn offset(
         return Err(Unsupported::not_representable(Feature::TexelOffset).into());
     }
     let Some(k) = k else {
-        return dynamic_offset(cx, v, lanes, gather).map(Some);
+        return match dynamic_offset(cx, v, lanes, gather)? {
+            Offset::Const(k) if k.iter().all(|x| *x == 0) => Ok(None),
+            other => Ok(Some(other)),
+        };
     };
     in_device_range(cx, &k, gather)?;
     Ok(Some(Offset::Const(k)))
@@ -751,9 +788,12 @@ fn dynamic_offset(
     if offset_features_missing(cx, gather).is_empty() {
         return Ok(Offset::Dynamic(value, None));
     }
-    let arms = super::OffsetArms {
-        lanes: offset_lanes(cx, v, lanes),
-    };
+    let lanes = offset_lanes(cx, v, lanes);
+    if let Some(k) = lanes.iter().copied().collect::<Option<Vec<i32>>>() {
+        in_device_range(cx, &k, gather)?;
+        return Ok(Offset::Const(k));
+    }
+    let arms = super::OffsetArms { lanes };
     count_arms(cx, &arms, gather)?;
     Ok(Offset::Dynamic(value, Some(arms)))
 }
@@ -819,6 +859,19 @@ fn offset_lane(cx: &SelectCx<'_>, v: Value, n: u8, lane: u32, steps: &mut usize)
     };
     *steps = steps.checked_sub(1)?;
     match &cx.body.insts.get(i)?.kind {
+        InstKind::Freeze(inner) => offset_lane(cx, *inner, n, lane, steps),
+        InstKind::ExtractElement { vec, idx } if n == 1 => {
+            let Const::Int(k) = konst(cx, *idx)? else {
+                return None;
+            };
+            let vec_len = match cx.entry.module.types().get(cx.value_ty(*vec)?)? {
+                crate::air::ir::Type::Vector { len, .. } => *len,
+                _ => return None,
+            };
+            let idx = u32::try_from(*k).ok().filter(|j| *j < vec_len)?;
+            let vn = u8::try_from(vec_len).ok()?;
+            offset_lane(cx, *vec, vn, idx, steps)
+        }
         InstKind::InsertElement { vec, elt, idx } if n > 1 => {
             let Const::Int(k) = konst(cx, *idx)? else {
                 return None;
@@ -842,6 +895,38 @@ fn offset_lane(cx: &SelectCx<'_>, v: Value, n: u8, lane: u32, steps: &mut usize)
             } else {
                 offset_lane(cx, *b, n, m - from_a, steps)
             }
+        }
+        InstKind::Select { c, t, f, .. } => {
+            let c_lanes = match cx.entry.module.types().get(cx.value_ty(*c)?)? {
+                crate::air::ir::Type::Vector { len, .. } => u8::try_from(*len).ok()?,
+                _ => 1,
+            };
+            let c_lane = if c_lanes == 1 { 0 } else { lane };
+            if let Some(cond) = const_lane(cx, *c, c_lanes, c_lane) {
+                return if cond & 1 != 0 {
+                    offset_lane(cx, *t, n, lane, steps)
+                } else {
+                    offset_lane(cx, *f, n, lane, steps)
+                };
+            }
+            let tv = offset_lane(cx, *t, n, lane, steps)?;
+            let fv = offset_lane(cx, *f, n, lane, steps)?;
+            (tv == fv).then_some(tv)
+        }
+        InstKind::Phi { incoming, .. } => {
+            let mut decided: Option<i32> = None;
+            for &(inc, _) in incoming.iter() {
+                if inc == v {
+                    continue;
+                }
+                let iv = offset_lane(cx, inc, n, lane, steps)?;
+                match decided {
+                    None => decided = Some(iv),
+                    Some(prev) if prev == iv => {}
+                    Some(_) => return None,
+                }
+            }
+            decided
         }
         InstKind::BinOp { op, a, b, .. } => {
             let fold: fn(i32, i32) -> i32 = match op {
@@ -1939,10 +2024,10 @@ fn select_one(
                 key,
             }
         }
-        (ImageRef::Slot(_), SamplerArg::Heap(_)) => {
-            return Err(
-                Unsupported::argument_buffer(ArgumentBufferCause::HeapSamplerOnSlotTexture).into(),
-            )
+        (ImageRef::Slot(texture), SamplerArg::Heap(sampler)) => {
+            let key = SlotHeapSamplerKey { texture, compare };
+            cx.families.sampler.slot_heap_samplers.insert(key);
+            Source::SlotHeapSampler { sampler, key }
         }
     };
     // A depth comparison, the device's, reads the texture's depth image, which Vulkan may hold
@@ -1997,6 +2082,13 @@ fn select_one(
         cube,
         clamp_reference,
     };
+    if let (Pixel::Spec(n), Source::Combined(key)) = (sampling.pixel, sampling.source) {
+        cx.families
+            .sampler
+            .pixel_pairs
+            .entry((key.texture, n, sampling.lanes))
+            .or_insert(key);
+    }
     Ok(sampling)
 }
 

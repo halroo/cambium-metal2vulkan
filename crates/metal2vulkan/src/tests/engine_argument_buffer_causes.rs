@@ -351,7 +351,6 @@ fn each_argument_buffer_refusal_names_its_cause() {
         ),
     ];
     for (cause, entry) in [
-        ("HeapSamplerOnSlotTexture", "k_slot_heap_sampler"),
         ("MemberKind", "k_member_kind"),
         ("MemberKind", "k_member_kind_data"),
         ("MixedAccess", "k_mixed_access"),
@@ -363,6 +362,9 @@ fn each_argument_buffer_refusal_names_its_cause() {
         ("HeapCube", "k_heap_cube"),
     ] {
         outcomes.push((cause, entry, compile(&text, entry, &m3).map(|_| ())));
+    }
+    if let Err(e) = compile(&text, "k_slot_heap_sampler", &m3) {
+        panic!("k_slot_heap_sampler, a static texture slot sampled through a heap sampler, is refused: {e}");
     }
     if let Err(e) = compile(&ubt, "ubt_cast", &m3) {
         panic!("ubt_cast, a buffer of no layout read at a constant offset, is refused: {e}");

@@ -542,7 +542,7 @@ pub struct DispatchPlan {
     /// A kernel whose private arena lives in device memory (`memory::plan::ArenaLayout::device`):
     /// each invocation reaches its slot by its index in its dispatch ([`KernelDecl::arena_slot`]).
     pub private_arena: bool,
-    /// An object or mesh function: its workgroup is its pipeline's stated maximum `(sx, sy, sz)`,
+    /// An object, mesh or indirect kernel workgroup at its pipeline's stated maximum `(sx, sy, sz)`,
     /// made once at the pipeline's creation, and Metal's threadgroup of each draw is always the
     /// region's nominal size `L` within it (the module docs' threadgroups at the stated maximum).
     pub at_max: bool,
@@ -709,7 +709,9 @@ pub fn plan_kernel(cx: &mut SelectCx<'_>, tier: Tier) -> Result<DispatchPlan, Er
         // (`MTLRenderCommandEncoder.h`; the module docs).
         _ => {}
     }
-    let grid_edge = partial_groups && grid_edge(cx);
+    // Indirect workgroups already have their partition, including for kernels that
+    // could otherwise run as grid tiles.
+    let grid_edge = partial_groups && !cx.inputs.indirect_threadgroups && grid_edge(cx);
     if grid_edge {
         cx.facts.insert(RuntimeFact::GridTiles);
     }
@@ -733,10 +735,11 @@ pub fn plan_kernel(cx: &mut SelectCx<'_>, tier: Tier) -> Result<DispatchPlan, Er
         pinned_subgroup_size,
         deep,
         private_arena: cx.memory.priv_arena.device,
-        at_max: matches!(
-            cx.stage,
-            crate::pipeline::sym::Stage::Object | crate::pipeline::sym::Stage::Mesh
-        ),
+        at_max: cx.inputs.indirect_threadgroups
+            || matches!(
+                cx.stage,
+                crate::pipeline::sym::Stage::Object | crate::pipeline::sym::Stage::Mesh
+            ),
     })
 }
 

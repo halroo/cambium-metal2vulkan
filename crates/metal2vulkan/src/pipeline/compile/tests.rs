@@ -482,6 +482,12 @@ fn function_keys_cover_their_inputs() {
     let none = LoweringInputs::new();
     let base = a.function_compile_key(&fd, &none);
     assert_ne!(base, b.function_compile_key(&fd, &none));
+    let mut carried = LoweringInputs::new();
+    let mut extents = LoweringInputs::new();
+    extents.texture_extents = true;
+    assert_ne!(base, a.function_compile_key(&fd, &extents));
+    carried.draw_buffer_word = true;
+    assert_ne!(base, a.function_compile_key(&fd, &carried));
     let mut empty = LoweringInputs::new();
     empty.vertex_fetch = Some(VertexFetchProjection::new());
     assert_eq!(base, a.function_compile_key(&fd, &empty));
@@ -537,6 +543,13 @@ fn function_keys_cover_their_inputs() {
         a.function_compile_key(&fd, &plain_flat),
         a.function_compile_key(&fd, &call_flat)
     );
+    let mut command = LoweringInputs::new();
+    command.indirect_threadgroups = true;
+    let mut partial = LoweringInputs::new();
+    partial.partial_threadgroups = true;
+    let key = a.function_compile_key(&fd, &command);
+    assert_ne!(with_true, key);
+    assert_ne!(a.function_compile_key(&fd, &partial), key);
     // So is the raw render target slice index's varying.
     let mut layer = LoweringInputs::new();
     layer.render_target_array_index_varying = true;
@@ -643,6 +656,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", absent_varyings: {}", "")
                 .replace(", folded_groups: false", "")
                 .replace(", partial_threadgroups: false", "")
+                .replace(", indirect_threadgroups: false", "")
                 .replace(", extended_range: {}", "")
                 .replace(", extended_range_colors: {}", "")
                 .replace(", word_colors: {}", "")
@@ -672,6 +686,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", depth_range_fold: false", "")
                 .replace(", push_base: 0", "")
                 .replace(", word_bound_buffers: {}", "")
+                .replace(", draw_buffer_word: false", "")
                 .replace(", uniform_constant_buffers: false", "")
                 .replace(", storage_constant_buffers: {}", "")
                 .replace(", arrayed_fetches: {}", "")
@@ -682,7 +697,8 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", two_plane_handles: false", "")
                 .replace(", input_attachments: {}", "")
                 .replace(", tile_image_attachments: false", "")
-                .replace(", texture_rows: false", ""),
+                .replace(", texture_rows: false", "")
+                .replace(", texture_extents: false", ""),
             "{derived}"
         );
     }

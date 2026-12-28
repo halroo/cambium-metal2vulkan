@@ -4329,11 +4329,12 @@ fn unwritten_slots_are_loaded_through_non_writable_places() {
 
 /// A storage slot's read without a format that no input names (`engine/rrp_swizzled_storage`'s
 /// `rrp_sw_rwread_f`), under the identity domains on a device that reads storage so by the formats'
-/// own bits alone (`DeviceProfile::storage_reads_by_format_bits`: the Iris Xe, which lacks
-/// `shaderStorageImageReadWithoutFormat` and sets the read bit on every read-write tier format), is
-/// declared without a format, as a heap storage class's read is: the pipeline requires the SPIR-V
-/// capability and not the feature. With one tier format's bit cleared (`RGBA16Float`) the read is
-/// still refused as `Unsupported{IdentityDomains}`.
+/// own bits alone (`DeviceProfile::storage_reads_by_format_bits`: ANV before Gfx12.5, where
+/// `shaderStorageImageReadWithoutFormat` is false and the neutral `R32` formats set the read bit),
+/// is declared without a format: the pipeline requires the SPIR-V capability and not the feature,
+/// including on Gen9 ANV (`UHD Graphics 630`) where non-`R32` tier-2 formats lack the read bit and
+/// are specialized at dispatch under `LoweringInputs::storage_images`. With the neutral `R32Float`
+/// format's bit cleared too, the read is refused as `Unsupported{IdentityDomains}`.
 #[test]
 fn a_storage_read_the_formats_bits_grant_is_formatless_under_the_identity_domains() {
     use crate::device::requirements::SpirvCapability;
@@ -4359,10 +4360,22 @@ fn a_storage_read_the_formats_bits_grant_is_formatless_under_the_identity_domain
         .features
         .contains(&VkFeature::ShaderStorageImageReadWithoutFormat));
 
+    let mut gen9 = desc.clone();
+    for format in [vk::Format::R16G16B16A16_SFLOAT, vk::Format::R8G8B8A8_UNORM] {
+        let props = gen9.formats.formats.get_mut(&format).expect("tier-2 format");
+        props.optimal_tiling = props
+            .optimal_tiling
+            .difference(vk::FormatFeatureFlags2::STORAGE_READ_WITHOUT_FORMAT);
+    }
+    let gen9 = Device::from_queries(gen9).unwrap_or_else(|e| panic!("{e}"));
+    assert!(gen9.profile().storage_reads_by_format_bits());
+    let gen9_pipe = compiled(&gen9).unwrap_or_else(|e| panic!("gen9: {e}"));
+    assert!(gen9_pipe.requirements.spirv_capabilities.contains(&capability));
+
     let mut cleared = desc.clone();
     let props = (cleared.formats.formats)
-        .get_mut(&vk::Format::R16G16B16A16_SFLOAT)
-        .expect("RGBA16F");
+        .get_mut(&vk::Format::R32_SFLOAT)
+        .expect("R32F");
     props.optimal_tiling = props
         .optimal_tiling
         .difference(vk::FormatFeatureFlags2::STORAGE_READ_WITHOUT_FORMAT);

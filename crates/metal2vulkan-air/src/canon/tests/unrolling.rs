@@ -257,3 +257,259 @@ fn a_loop_whose_branches_the_run_decides_stays() {
     let text = body_text(&counted(Bound::Trips(3), Ops::Run, None).unwrap());
     assert!(text.contains("switch"), "{text}");
 }
+
+/// A scalar recurrence with a dynamic bound and a loop-carried product. The induction
+/// variable deliberately follows the accumulator and has its incoming edges reversed.
+fn recurrence(hint: Unroll, effect: bool, stride: u64, pred: IntPredicate) -> Entry {
+    let mut m = ModuleBuilder::new();
+    let void = m.void();
+    let boolean = m.int(1);
+    let int = m.int(32);
+    let float = m.float();
+    let dev = m.ptr(AddrSpace::Device);
+    let zero = m.const_int(int, 0);
+    let step = m.const_int(int, stride);
+    let fty = m.fn_ty(void, &[dev, dev, dev]);
+    let mut f = m.define("k", fty);
+    let entry = BlockId::new(0);
+    let header = f.block();
+    let exit = f.block();
+    let x = load(&mut f, float, arg(1));
+    let n = load(&mut f, int, arg(2));
+    f.br(header);
+    f.switch_to(header);
+    let phi = |v| InstKind::Phi {
+        incoming: Box::new([(v, entry)]),
+        fmf: FastMath::NONE,
+    };
+    let acc = f.push(float, phi(x));
+    let i = f.push(int, phi(zero));
+    let sum = f.bin(BinOp::FAdd, acc, x);
+    let product = f.bin(BinOp::FMul, sum, x);
+    if effect {
+        store(&mut f, sum, arg(0));
+    }
+    let next = f.bin(BinOp::Add, i, step);
+    let test = f.push(
+        boolean,
+        InstKind::ICmp {
+            pred,
+            a: next,
+            b: n,
+        },
+    );
+    let (t, failure) = if pred == IntPredicate::Eq {
+        (exit, header)
+    } else {
+        (header, exit)
+    };
+    f.push_void(InstKind::CondBr {
+        c: test,
+        t,
+        f: failure,
+        hints: Some(LoopHints {
+            unroll: hint,
+            must_progress: true,
+        }),
+    });
+    f.switch_to(exit);
+    store(&mut f, product, arg(0));
+    f.ret(None);
+    let k = f.finish();
+    let body = m.func_mut(k).unwrap().body.as_mut().unwrap();
+    for (id, values) in [
+        (acc, [(x, entry), (product, header)]),
+        (i, [(next, header), (zero, entry)]),
+    ] {
+        let Value::Inst(id) = id else { unreachable!() };
+        body.insts.get_mut(id).unwrap().kind = InstKind::Phi {
+            incoming: Box::new(values),
+            fmf: FastMath::NONE,
+        };
+    }
+    let abi = abi(
+        vec![kernel(k, vec![buffer(0, 0), buffer(1, 1), buffer(2, 2)])],
+        vec![],
+    );
+    specialize(m.finish().unwrap(), &abi, &request(&[]), &mut meter()).unwrap()
+}
+
+#[test]
+fn dynamic_fp_recurrences_keep_a_scalar_tail_and_consecutive_dependencies() {
+    for pred in [IntPredicate::Eq, IntPredicate::Ne] {
+        let e = recurrence(Unroll::Default, false, 1, pred);
+        let body = e.module.func(e.func).unwrap().body.as_ref().unwrap();
+        let mut loops = 0;
+        for (block, _) in body.blocks.iter() {
+            if !body.successors(block).any(|b| b == block) {
+                continue;
+            }
+            loops += 1;
+            let mut ops = body.block_insts(block);
+            let (phi, carried) = ops.next().unwrap();
+            let InstKind::Phi { incoming, .. } = &carried.kind else {
+                panic!("no accumulator")
+            };
+            let copies = match incoming.len() {
+                2 => 16,
+                3 => 1,
+                _ => panic!("wrong predecessor count"),
+            };
+            let mut last = Value::Inst(phi);
+            let _counter = ops.next().unwrap();
+            for _ in 0..copies {
+                let (sum, add) = ops.next().unwrap();
+                let InstKind::BinOp {
+                    op: BinOp::FAdd,
+                    a,
+                    b,
+                    ..
+                } = add.kind
+                else {
+                    panic!("missing add")
+                };
+                assert_eq!(a, last);
+                let (product, mul) = ops.next().unwrap();
+                let InstKind::BinOp {
+                    op: BinOp::FMul,
+                    a: lhs,
+                    b: rhs,
+                    ..
+                } = mul.kind
+                else {
+                    panic!("missing multiply")
+                };
+                assert_eq!((lhs, rhs), (Value::Inst(sum), b));
+                last = Value::Inst(product);
+            }
+            assert!(incoming.contains(&(last, block)));
+            if copies == 16 {
+                let tail_check = body.successors(block).find(|&b| b != block).unwrap();
+                let tail = body
+                    .successors(tail_check)
+                    .find(|&b| body.successors(b).any(|s| s == b))
+                    .unwrap();
+                let (_, first) = body.block_insts(tail).next().unwrap();
+                let InstKind::Phi { incoming, .. } = &first.kind else {
+                    panic!("missing tail phi")
+                };
+                assert!(incoming.contains(&(last, tail_check)));
+            }
+        }
+        assert_eq!(loops, 2);
+    }
+}
+
+#[test]
+fn dynamic_unrolling_respects_loop_hints_effects_and_exit_shape() {
+    for (hint, effect, stride, pred) in [
+        (Unroll::Disable, false, 1, IntPredicate::Eq),
+        (Unroll::Count(2), false, 1, IntPredicate::Eq),
+        (Unroll::Default, true, 1, IntPredicate::Eq),
+        (Unroll::Default, false, 2, IntPredicate::Eq),
+        (Unroll::Default, false, 1, IntPredicate::Ult),
+    ] {
+        let text = body_text(&recurrence(hint, effect, stride, pred));
+        assert_eq!(text.matches("fmul").count(), 1, "{text}");
+    }
+}
+
+#[test]
+fn dynamic_llvm_fmuladd_and_wide_recurrences_group_cleanly() {
+    use crate::intrinsics::{Elem, LlvmFloatOp, LlvmIntrinsic, NumTy};
+
+    let mut m = ModuleBuilder::new();
+    let void = m.void();
+    let boolean = m.int(1);
+    let int = m.int(32);
+    let float = m.float();
+    let v4 = m.vector(float, 4);
+    let dev = m.ptr(AddrSpace::Device);
+    let zero = m.const_int(int, 0);
+    let one = m.const_int(int, 1);
+    let fma_ty = m.fn_ty(v4, &[v4, v4, v4]);
+    let fma_decl = m.declare("llvm.fmuladd.v4f32", fma_ty);
+    let fma_op = LlvmIntrinsic::Float {
+        op: LlvmFloatOp::FMulAdd,
+        ty: NumTy {
+            elem: Elem::F32,
+            lanes: 4,
+        },
+    };
+    let fty = m.fn_ty(void, &[dev, dev, dev]);
+    let mut f = m.define("k", fty);
+    let entry = BlockId::new(0);
+    let header = f.block();
+    let exit = f.block();
+    let x0 = load(&mut f, v4, arg(1));
+    let n = load(&mut f, int, arg(2));
+    f.br(header);
+    f.switch_to(header);
+    let phi = |v| InstKind::Phi {
+        incoming: Box::new([(v, entry)]),
+        fmf: FastMath::NONE,
+    };
+    let x = f.push(v4, phi(x0));
+    let y = f.push(v4, phi(x0));
+    let i = f.push(int, phi(zero));
+    let yc = f.bin(BinOp::FMul, y, x0);
+    let x1 = call(
+        &mut f,
+        v4,
+        Callee::Llvm {
+            decl: fma_decl,
+            op: fma_op,
+        },
+        &[x, x0, yc],
+    );
+    let xc = f.bin(BinOp::FMul, x1, x0);
+    let y1 = call(
+        &mut f,
+        v4,
+        Callee::Llvm {
+            decl: fma_decl,
+            op: fma_op,
+        },
+        &[y, x0, xc],
+    );
+    let next = f.bin(BinOp::Add, i, one);
+    let test = f.push(
+        boolean,
+        InstKind::ICmp {
+            pred: IntPredicate::Eq,
+            a: n,
+            b: next,
+        },
+    );
+    f.push_void(InstKind::CondBr {
+        c: test,
+        t: exit,
+        f: header,
+        hints: None,
+    });
+    f.switch_to(exit);
+    let out = f.bin(BinOp::FAdd, x1, y1);
+    store(&mut f, out, arg(0));
+    f.ret(None);
+    let k = f.finish();
+    let body = m.func_mut(k).unwrap().body.as_mut().unwrap();
+    for (id, values) in [
+        (x, [(x0, entry), (x1, header)]),
+        (y, [(x0, entry), (y1, header)]),
+        (i, [(zero, entry), (next, header)]),
+    ] {
+        let Value::Inst(id) = id else { unreachable!() };
+        body.insts.get_mut(id).unwrap().kind = InstKind::Phi {
+            incoming: Box::new(values),
+            fmf: FastMath::NONE,
+        };
+    }
+    let abi = abi(
+        vec![kernel(k, vec![buffer(0, 0), buffer(1, 1), buffer(2, 2)])],
+        vec![],
+    );
+    let e = specialize(m.finish().unwrap(), &abi, &request(&[]), &mut meter()).unwrap();
+    let text = body_text(&e);
+    // 16 bulk copies (32 fmul + 32 fmuladd) + 1 scalar tail (2 fmul + 2 fmuladd) = 34 each.
+    assert_eq!(text.matches("op: FMulAdd").count(), 34, "{text}");
+}

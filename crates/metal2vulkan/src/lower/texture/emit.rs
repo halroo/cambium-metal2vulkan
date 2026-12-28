@@ -2239,7 +2239,29 @@ fn query_value(
             }
         }
         QueryKind::Size { component: c } => {
-            let s = size(fb)?;
+            let extent = match q.image {
+                ImageRef::Slot(index) => cx
+                    .plan
+                    .families
+                    .texture
+                    .slots
+                    .get(&index)
+                    .filter(|s| s.pushed_extent)
+                    .map(|s| s.slot),
+                ImageRef::Heap { .. } => None,
+            };
+            let s = match extent {
+                Some(slot) => {
+                    // Keep image queries in the general XR form: changing the dependency
+                    // can prevent unrolling loops with the extra per-sample conversion.
+                    let plain = super::extended_unorm::plain_slots(fb)?;
+                    let pushed =
+                        cx.push_field(fb, crate::pipeline::sym::PushField::TextureExtent(slot))?;
+                    let queried = size(fb)?;
+                    fb.select(plain, pushed, queried)?
+                }
+                None => size(fb)?,
+            };
             let e = component(fb, s, c)?;
             match level {
                 Some(l) => level_extent(fb, e, l)?,

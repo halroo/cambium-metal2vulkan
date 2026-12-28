@@ -624,7 +624,6 @@ mod on_device {
             let row = align.max(256);
             let width = u32::try_from(row / 4).expect("a width");
             let mut d = TextureDescriptor::new(TextureType::Type2D, format, width, HEIGHT);
-            d.usage = TextureUsage::SHADER_READ;
             let _grant = (device.grant_indices(IndexClass::Texture, 4096, 4))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let queue = device.new_command_queue(4).expect("a queue");
@@ -653,7 +652,22 @@ mod on_device {
             };
             let mut indices = 4096..;
             let mut seeds = 1..;
-            for (form, pitch) in [("in place", row), ("an image of its own", row + align)] {
+            // A driver that lays its own pitch also rejects the wider explicit rows.
+            // Keep both the in-place and the copied case on devices supporting modifiers.
+            device
+                .core()
+                .plane_layout_own_pitch
+                .store(row, std::sync::atomic::Ordering::Relaxed);
+            let sampled = TextureUsage::SHADER_READ;
+            for (form, pitch, usage) in [
+                ("in place", row, sampled),
+                (
+                    "an image of its own",
+                    row + align,
+                    sampled | TextureUsage::RENDER_TARGET,
+                ),
+            ] {
+                d.usage = usage;
                 let len = pitch * u64::from(HEIGHT);
                 let block = (device.take_block(MemoryClass::Shared, len)).expect("a block");
                 let buffer = (device.new_buffer(block.id, 0, len, None)).expect("a buffer");

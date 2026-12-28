@@ -316,9 +316,83 @@ impl Device {
         (core.counters).timed(Part::ExportMake, size, exported - started, true);
         Ok((block, export))
     }
+
+    /// Allocates a host-coherent, host-mapped `MemoryClass::Shared` block of `len` bytes rounded up
+    /// to 64 KiB, exportable as `handle` without dedicated-allocation restriction so buffers (with
+    /// real BDA `gpu_address`) and linear textures (`Bind::InPlace`) can be placed directly inside
+    /// it and shared zero-copy with external `mmap` consumers.
+    pub fn new_exported_shared_block(
+        &self,
+        handle: ExportHandle,
+        len: u64,
+    ) -> Result<(Block, Export), Error> {
+        let started = crate::host_time();
+        let core = self.core();
+        if core.closed() {
+            return Err(Error::Quiesced);
+        }
+        if !core.exports.offers(handle) {
+            return Err(Error::Limit(Limit::NoExport { handle }));
+        }
+        if core.coherence.is_some() {
+            return Err(Error::Limit(Limit::ExportType {
+                handle,
+                listed: None,
+            }));
+        }
+        // SAFETY: the device's buffers export `handle`, its extensions enabled, and the device's
+        // Shared memory type is host-coherent.
+        let (memory, size) = unsafe { memory::export_shared(core, len, handle) }?;
+        let info = memory.info();
+        let raw = memory.device_memory();
+        let claiming = crate::host_time();
+        let block = Block::claim(core, info, memory::Block::new(memory, Arc::clone(core)));
+        let exporting = crate::host_time();
+        (core.counters).timed(Part::ExportClaim, size, exporting - claiming, false);
+        let handle = core.exports.handle(raw, handle)?;
+        let exported = crate::host_time();
+        (core.counters).timed(Part::ExportHandle, size, exported - exporting, false);
+        let export = Export {
+            handle,
+            size,
+            memory_type: core.memory_type(crate::MemoryClass::Shared),
+        };
+        (core.counters).timed(Part::ExportMake, size, exported - started, true);
+        Ok((block, export))
+    }
 }
 
 impl Block {
+    /// Carves a zero-cost sub-range claim `[offset, offset + len)` over a `Shared` block with its
+    /// own `BlockId`, `contents`, `gpu_address`, and retirement `release` callback.
+    pub fn slice(
+        &self,
+        offset: u64,
+        len: u64,
+        release: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<Block, Error> {
+        let (core, under) = self.held()?;
+        let align = core.ring.align().max(256);
+        let end = offset.saturating_add(len);
+        if self.class != crate::MemoryClass::Shared
+            || len == 0
+            || !offset.is_multiple_of(align)
+            || end > under.memory.len
+        {
+            return Err(Error::Limit(Limit::BlockLen {
+                len,
+                max: under.memory.len,
+            }));
+        }
+        let slice_mem = memory::slice_memory(&core, &under.memory, offset, len)?;
+        let info = slice_mem.info();
+        Ok(Block::claim(
+            &core,
+            info,
+            memory::Block::sub_range(slice_mem, Arc::clone(&core), under, release),
+        ))
+    }
+
     /// No Metal counterpart: the other API's writes into this exported block
     /// ([`Device::new_exported_block`]) are done, and the runtime's commands may now read them.
     /// The consumer calls it once the other API's work that wrote the block has completed (its

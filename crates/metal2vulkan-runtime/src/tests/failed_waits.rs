@@ -1,7 +1,7 @@
 //! A wait of the runtime's whose call fails for want of memory, under a device cfg on every device
 //! of the cfg's kind, through the tests' stand-ins for that failure (`Core::fail_wakes`,
 //! `Core::fail_waits`): a wake of the completion thread whose `vkSignalSemaphore` fails is owed,
-//! and the next wake of any kind delivers it; a host wait on what the GPU has pending whose call
+//! and needs no further submission to deliver it. A host wait on what the GPU has pending whose call
 //! fails is made again, so it returns only once the GPU is done: the device's idle wait, and a
 //! restoring make's wait for its batch, whose write-back of the host's bytes so never runs after
 //! the make returns.
@@ -21,7 +21,7 @@ use crate::{
 };
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a test watches for a call that is not to return, or a listener that is not to run,
 /// yet.
@@ -45,56 +45,56 @@ fn done(command_buffer: &CommandBuffer) -> bool {
     )
 }
 
-/// With a fill in flight behind the gate, the completion thread waits on the GPU for the progress
-/// semaphore. A listener posted at a value the host already set is the thread's to run, and the
-/// wake that tells it fails: the listener does not run. A second fill's commit, whose own wake is
-/// for more work in flight alone, which a thread waiting for the progress semaphore needs no wake
-/// for, delivers the owed one: the listener runs while the gate still holds both fills.
+/// A listener on an already reached value can be the only way to open a GPU gate.
+/// Its failed wake must be delivered even if no other work arrives. A later flight-only
+/// wake may also deliver it. Neither path completes a fill ahead of the gate.
 #[test]
-fn a_failed_wake_is_owed_to_the_next_wake() {
+fn a_failed_wake_needs_no_further_submission() {
     each_device(Label::FailedWakeOwed, |name, _, device| {
-        let mut arena = Arena::new(&device);
-        let target = arena.buffer();
-        let event = shared_event(&device);
-        let queue = queue(&device);
-        let busy = Busy::new(&device);
-        let first = queue.command_buffer().expect("a command buffer");
-        fill(&first, &target, 1);
-        submitted(name, &device, &first);
-        let core = device.core();
-        within(name, || core.done.gpu_wait().is_some());
-        event.set_signaled_value(1);
-        core.fail_wakes.store(1, Relaxed);
-        let (send, receive) = mpsc::channel();
-        (event.notify_listener(1, move |value| {
-            let _ = send.send(value);
-        }))
-        .expect("a listener");
-        assert_eq!(
-            core.fail_wakes.load(Relaxed),
-            0,
-            "{name}: the listener's wake was tried, and failed"
-        );
-        assert!(
-            receive.recv_timeout(QUIET).is_err(),
-            "{name}: the listener ran with its wake failed"
-        );
-        let second = queue.command_buffer().expect("a command buffer");
-        fill(&second, &target, 2);
-        submitted(name, &device, &second);
-        assert_eq!(
-            receive.recv_timeout(PATIENCE),
-            Ok(1),
-            "{name}: the second commit's wake delivered the owed one"
-        );
-        assert!(
-            !done(&first) && !done(&second),
-            "{name}: the gate still holds both fills"
-        );
-        busy.open();
-        finished(name, &first);
-        finished(name, &second);
-        drop((first, second, busy, queue, event, target, arena, device));
+        for more in [false, true] {
+            let mut arena = Arena::new(&device);
+            let target = arena.buffer();
+            let event = shared_event(&device);
+            let queue = queue(&device);
+            let busy = Busy::new(&device);
+            let first = queue.command_buffer().expect("a command buffer");
+            fill(&first, &target, 1);
+            submitted(name, &device, &first);
+            let core = device.core();
+            within(name, || core.done.gpu_wait().is_some());
+            event.set_signaled_value(1);
+            core.fail_wakes.store(1, Relaxed);
+            let (send, receive) = mpsc::channel();
+            (event.notify_listener(1, move |value| {
+                let _ = send.send(value);
+            }))
+            .expect("a listener");
+            assert_eq!(
+                core.fail_wakes.load(Relaxed),
+                0,
+                "{name}: the listener's wake was tried, and failed"
+            );
+            let second = more.then(|| {
+                let next = queue.command_buffer().expect("a command buffer");
+                fill(&next, &target, 2);
+                submitted(name, &device, &next);
+                next
+            });
+            let delivered = receive.recv_timeout(Duration::from_secs(2));
+            if !more {
+                // Hold a real submission through the first queue check. Neither the
+                // expired waits nor a successful empty batch may retire the fill.
+                std::thread::sleep(crate::complete::LOSS_POLL * 13);
+            }
+            let held = !done(&first) && !second.as_ref().is_some_and(done);
+            busy.open();
+            finished(name, &first);
+            if let Some(next) = &second {
+                finished(name, next);
+            }
+            assert_eq!(delivered, Ok(1), "{name}: owed wake, more work: {more}");
+            assert!(held, "{name}: the gate still holds the submitted work");
+        }
     });
 }
 
@@ -111,6 +111,15 @@ fn a_failed_idle_wait_is_made_again() {
         fill(&command_buffer, &target, 1);
         submitted(name, &device, &command_buffer);
         let core = Arc::clone(device.core());
+        core.fail_waits.store(1, Relaxed);
+        let progress = core.work.progress();
+        assert!(progress > 0);
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert!(
+            !core.wait_progress(progress, Some(deadline)),
+            "{name}: a wait error is not progress"
+        );
+        assert_eq!(core.fail_waits.load(Relaxed), 0);
         core.fail_waits.store(1, Relaxed);
         let (send, receive) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
@@ -134,6 +143,27 @@ fn a_failed_idle_wait_is_made_again() {
         (receive.recv_timeout(PATIENCE)).expect("the idle wait returns once the gate opens");
         waiter.join().expect("the waiting thread");
         finished(name, &command_buffer);
+        assert!(
+            device.core().wait_progress(progress, Some(Instant::now())),
+            "{name}: the real submission finished"
+        );
+        // A consumer-reported failure can leave the Vulkan device live. Its idle
+        // wait must still run before teardown, even after a transient error.
+        device.report_loss(crate::DeviceLoss {
+            call: "vkQueuePresentKHR",
+            result: ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            fault: None,
+        });
+        device.core().fail_waits.store(1, Relaxed);
+        let mut called = false;
+        crate::complete::wait_through(device.core(), || {
+            called = true;
+            Ok(())
+        });
+        assert!(
+            called,
+            "{name}: reported loss skipped the driver's idle wait"
+        );
         drop((command_buffer, busy, queue, target, arena, device));
     });
 }

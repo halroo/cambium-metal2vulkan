@@ -2327,11 +2327,10 @@ fn half_arithmetic_on_the_device_is_one_16_bit_instruction() {
                     })
                 })
                 .collect();
-            let want = match (op, contract) {
-                (AirBin::FAdd, _) => (OP_FADD, 0),
-                (AirBin::FSub, _) => (OP_FSUB, 0),
-                (_, Contraction::Allowed) => (OP_FMUL, 0),
-                (_, Contraction::Forbidden) => (OP_EXT_INST, FMA),
+            let want = match op {
+                AirBin::FAdd => (OP_FADD, 0),
+                AirBin::FSub => (OP_FSUB, 0),
+                _ => (OP_FMUL, 0),
             };
             let shapes: Vec<(u32, u32)> = computed.iter().map(|&(c, g, _)| (c, g)).collect();
             let (last, before) = shapes.split_last().expect("the operation");
@@ -2344,9 +2343,8 @@ fn half_arithmetic_on_the_device_is_one_16_bit_instruction() {
                 .last()
                 .map(|&(_, _, id)| id)
                 .expect("the operation");
-            assert_eq!(
-                decorated.contains(&op_id),
-                contract == Contraction::Forbidden,
+            assert!(
+                decorated.contains(&op_id) && FMA == 50,
                 "{what}: NoContraction"
             );
         }

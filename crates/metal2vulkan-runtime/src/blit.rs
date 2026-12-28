@@ -57,7 +57,7 @@ use crate::texture::{
 use ash::vk;
 use metal2vulkan::metal::format::{self as formats, FormatEmulation};
 use metal2vulkan::metal::{PixelFormat, TextureType};
-use metal2vulkan::pipeline::{PrecisionNote, SampledType};
+use metal2vulkan::pipeline::{IndirectDispatchLayout, PrecisionNote, SampledType};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -316,6 +316,51 @@ impl BlitCommandEncoder {
                     named_write,
                     &[region],
                 );
+                if crate::display_trace::active() {
+                    for (kind, texture, offset, subresource, writes) in [
+                        (
+                            "m2v_surface_blit_read",
+                            source,
+                            region.src_offset,
+                            region.src_subresource,
+                            false,
+                        ),
+                        (
+                            "m2v_surface_blit_write",
+                            destination,
+                            region.dst_offset,
+                            region.dst_subresource,
+                            true,
+                        ),
+                    ] {
+                        let parent = crate::display_trace::resource(
+                            kind,
+                            building.trace_work,
+                            command,
+                            Reached::Texture(texture.object()),
+                            &[
+                                offset.x as u64,
+                                offset.y as u64,
+                                offset.z as u64,
+                                region.extent.width.into(),
+                                region.extent.height.into(),
+                                region.extent.depth.into(),
+                                subresource.mip_level.into(),
+                                subresource.base_array_layer.into(),
+                            ],
+                        );
+                        if writes && parent.is_some() {
+                            crate::display_trace::input(
+                                "m2v_surface_blit_input",
+                                building.trace_work,
+                                command,
+                                source.object(),
+                                [2, 0, 0],
+                                parent,
+                            );
+                        }
+                    }
+                }
             }
             close(core, command, back);
         }
@@ -653,6 +698,19 @@ impl BlitCommandEncoder {
         let command = building.ordered_command()?;
         building.overs_after(overs, false);
         // Marked after `ordered_command`, as a copy into a buffer is.
+        if crate::display_trace::active() {
+            crate::display_trace::resource(
+                "m2v_surface_buffer_copy",
+                building.trace_work,
+                command,
+                Reached::Buffer(destination.span()),
+                &[
+                    from.base + source_offset,
+                    to.base + destination_offset,
+                    size,
+                ],
+            );
+        }
         if destination.is_shared() {
             building.wrote_host();
         }
@@ -799,7 +857,7 @@ impl BlitCommandEncoder {
         into_image: bool,
     ) -> Result<(), Error> {
         let (core, building) = self.parts();
-        let vk_buffer = buffer.device_range().0;
+        let (vk_buffer, buffer_base) = buffer.device_range();
         // The copies' segment marks what they do and takes the copies back owed to them, in a new
         // one past a signal.
         building.open_segment()?;
@@ -912,6 +970,57 @@ impl BlitCommandEncoder {
                         building.count(Metric::BlitBarriers);
                     }
                     for region in slab {
+                        if crate::display_trace::active() {
+                            let (image, bytes) = match into_image {
+                                true => ("m2v_surface_blit_write", "m2v_surface_blit_buffer_read"),
+                                false => ("m2v_surface_blit_read", "m2v_surface_blit_buffer_write"),
+                            };
+                            let detail = [
+                                region.image_offset.x as u64,
+                                region.image_offset.y as u64,
+                                region.image_offset.z as u64,
+                                region.image_extent.width.into(),
+                                region.image_extent.height.into(),
+                                region.image_extent.depth.into(),
+                                region.image_subresource.mip_level.into(),
+                                region.image_subresource.base_array_layer.into(),
+                                region.buffer_offset,
+                                region.buffer_row_length.into(),
+                            ];
+                            crate::display_trace::resource(
+                                image,
+                                building.trace_work,
+                                command,
+                                Reached::Texture(texture.object()),
+                                &detail,
+                            );
+                            let matched = crate::display_trace::resource(
+                                bytes,
+                                building.trace_work,
+                                command,
+                                Reached::Buffer(buffer.span()),
+                                &detail,
+                            );
+                            if !into_image && matched.is_some() {
+                                let parent = region
+                                    .buffer_offset
+                                    .checked_sub(buffer_base)
+                                    .and_then(|offset| {
+                                        crate::display_trace::display_buffer_byte(
+                                            buffer.span(),
+                                            offset,
+                                        )
+                                    });
+                                crate::display_trace::input(
+                                    "m2v_surface_blit_input",
+                                    building.trace_work,
+                                    command,
+                                    texture.object(),
+                                    [2, 0, 0],
+                                    parent,
+                                );
+                            }
+                        }
                         match into_image {
                             true => device.cmd_copy_buffer_to_image(
                                 command,
@@ -982,6 +1091,15 @@ impl BlitCommandEncoder {
         let command = building.ordered_command()?;
         building.overs_after(overs, false);
         // Marked after `ordered_command`, as a copy into a buffer is.
+        if crate::display_trace::active() {
+            crate::display_trace::resource(
+                "m2v_surface_buffer_fill",
+                building.trace_work,
+                command,
+                Reached::Buffer(buffer.span()),
+                &[offset, end - offset, value.into()],
+            );
+        }
         if buffer.is_shared() {
             building.wrote_host();
         }
@@ -1008,12 +1126,9 @@ impl BlitCommandEncoder {
         Ok(())
     }
 
-    /// `resetCommandsInBuffer:withRange:`: commands `range` of `buffer` reset, each drawing nothing
-    /// with every slot bound to nothing, by copies from the device's template of reset commands of
-    /// the buffer's layout (`crate::indirect`): one `vkCmdCopyBuffer`, a region for each run of
-    /// as many commands as the template holds, between a fill's two barriers. An empty range
-    /// records nothing. The command buffer keeps the buffer's records and the template until it
-    /// retires.
+    /// `resetCommandsInBuffer:withRange:`: reset commands in `range` by copying a draw
+    /// template or filling dispatch records with zero. The command buffer keeps the blocks
+    /// through retirement. An empty range records nothing.
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's buffer; [`Refusal::CommandRange`] for a
     /// range past the buffer's commands; what making the template returns
@@ -1034,25 +1149,49 @@ impl BlitCommandEncoder {
         if range.is_empty() {
             return Ok(());
         }
-        let indirect = (core.indirect.as_ref())
-            .expect("a device that made an indirect command buffer enabled the extension");
-        let template = indirect.template(core, buffer.layout())?;
-        let (source, destination, regions) =
-            reset_regions(&template, buffer.layout(), buffer.records(), range);
+        let draw = buffer.draw_records();
+        let copy = if let Some(draw) = draw.filter(|d| !d.inherited) {
+            let indirect = core
+                .indirect
+                .as_ref()
+                .expect("draw records require the extension");
+            let template = indirect.template(core, draw.layout)?;
+            building.keep_block(template.block());
+            Some(reset_regions(
+                &template,
+                draw.layout,
+                draw.records,
+                range.clone(),
+            ))
+        } else {
+            None
+        };
         building.keep_block(buffer.records());
-        building.keep_block(template.block());
         let command = building.ordered_command()?;
         let earlier = [memory_barrier(Reach::Commands)];
         let written = [written()];
         let device = &core.device;
-        // SAFETY: the command buffer records outside any render pass and keeps both blocks until
-        // it retires; each region lies in the template and in the records (`reset_regions`).
+        // SAFETY: recording outside a render pass, with all blocks held. The checked
+        // range selects whole records, nonempty and four-byte aligned, past the header.
         unsafe {
             device.cmd_pipeline_barrier2(
                 command,
                 &vk::DependencyInfo::default().memory_barriers(&earlier),
             );
-            device.cmd_copy_buffer(command, source, destination, &regions);
+            if let Some((source, destination, regions)) = copy {
+                device.cmd_copy_buffer(command, source, destination, &regions);
+            } else {
+                let at = |i| {
+                    draw.map_or_else(
+                        || IndirectDispatchLayout::command(i),
+                        |d| d.layout.command(i),
+                    )
+                };
+                let start = at(range.start);
+                let size = at(range.end) - start;
+                let (destination, offset) = buffer.records().memory.range(start);
+                device.cmd_fill_buffer(command, destination, offset, size, 0);
+            }
             device.cmd_pipeline_barrier2(
                 command,
                 &vk::DependencyInfo::default().memory_barriers(&written),

@@ -384,7 +384,7 @@ pub(crate) struct Core {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fail_waits: std::sync::atomic::AtomicU32,
     /// For the device tests: how many more of the completion thread's GPU waits (its
-    /// `vkWaitSemaphores` of no timeout) fail as out of host memory once the driver's call
+    /// `vkWaitSemaphores` for progress or an event) fail as out of host memory once the wait
     /// returned, which loses the device as the driver's failure would.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fail_gpu_waits: std::sync::atomic::AtomicU32,
@@ -485,10 +485,7 @@ pub(crate) struct Core {
     /// device test builds alone, and so do its reads.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) plane_layout_own_pitch: std::sync::atomic::AtomicU64,
-    /// For the device tests: the process has no fd to spare for a duplicate of a dma-buf's fd,
-    /// so each duplicate the runtime makes of one, the block's at its import and a texture's for
-    /// its own import (`import::duplicate`), is refused while it is set. It exists in device test
-    /// builds alone, and so does its read.
+    /// For the device tests: no spare fd for a dma-buf duplicate or re-export.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), unix))]
     pub(crate) dma_buf_dups_refused: AtomicBool,
     /// For the device tests: a driver that fails a texture's own import of a dma-buf with
@@ -1054,6 +1051,7 @@ impl Device {
         let made = unsafe {
             objects(
                 &device,
+                profile,
                 &capabilities,
                 &counters,
                 (window, buffers, planes, inputs),
@@ -1141,8 +1139,11 @@ impl Device {
             Some(crate::indirect::Indirect::new(entries, limits))
         });
         let limits = &properties.properties.limits;
-        // The sampler arrays' two defaults count against the device's samplers too.
-        let sampler_cap = limits.max_sampler_allocation_count.saturating_sub(2);
+        // The sampler arrays' two defaults and set 0's immutable preset samplers count against the
+        // device's samplers too.
+        let sampler_cap = limits
+            .max_sampler_allocation_count
+            .saturating_sub(2 + crate::presets::PRESET_SAMPLER_COUNT as u32);
         let max_block_len = vulkan11
             .max_memory_allocation_size
             .min(vulkan13.max_buffer_size);
@@ -1160,6 +1161,11 @@ impl Device {
             max_elements: limits.max_texel_buffer_elements,
         };
         let limits = EncoderLimits {
+            indirect_draws: if core.multi_draw_indirect == vk::TRUE {
+                limits.max_draw_indirect_count
+            } else {
+                1
+            },
             max_group_count: limits.max_compute_work_group_count,
             max_shared_memory: limits.max_compute_shared_memory_size,
             max_viewport: limits.max_viewport_dimensions,
@@ -1362,6 +1368,7 @@ impl Device {
         lock(&device.shared.threads).submit = Some(submit);
         let complete = spawn("m2v-complete", core, Role::Complete, complete::run)?;
         lock(&device.shared.threads).complete = Some(complete);
+        crate::over::diagnostics::arm();
         Ok(device)
     }
 
@@ -1651,7 +1658,7 @@ impl Device {
     /// Managed buffer's copy-in) has completed on the GPU, stopping nothing: for a consumer that
     /// reads the device's memory out with nothing running (a VM's suspend). Metal's nearest is
     /// `waitUntilCompleted` on each queue's last command buffer. The uploads not yet submitted go
-    /// at once. It waits on the runtime's own completion: no poll, and no `vkDeviceWaitIdle`, so
+    /// at once. It waits on the runtime's own completion without `vkDeviceWaitIdle`, so
     /// the consumer's own work on the presenting queue is not waited for. A command buffer's
     /// completed handlers may still be running as it returns.
     ///
@@ -1980,9 +1987,14 @@ fn halt(
     let mut idle = submitted;
     core.pool.stop();
     idle &= finish(blocks, core, deadline, &mut left.blocks);
-    if quiesce && !on_submit {
-        idle &= core.wait_progress(core.work.progress(), deadline);
-    }
+    let pending = if quiesce && !on_submit {
+        let target = core.work.progress();
+        // A rejected submission need never signal its reserved timeline value.
+        let lost = core.work.lock().lost();
+        (lost || !core.wait_progress(target, deadline)).then_some(target)
+    } else {
+        None
+    };
     // The submit thread stops the completion thread as it ends; here only where it has ended, or
     // never ran. One past the deadline stops it when it ends alone.
     if submitted {
@@ -1991,6 +2003,11 @@ fn halt(
     match on_submit {
         false => idle &= finish(complete, core, deadline, &mut left.complete),
         true => left.complete = complete,
+    }
+    if let Some(target) = pending {
+        // On loss the completion thread retires each batch only after a confirmed
+        // device-idle wait. Loss alone says nothing about outstanding GPU access.
+        idle &= core.work.lock().lost() && core.done.completed() >= target;
     }
     core.reaper.stop(deadline);
     idle &= finish(reaper, core, deadline, &mut left.reaper);
@@ -2129,6 +2146,7 @@ unsafe fn consumer_features(
 /// `window`.
 unsafe fn objects(
     device: &ash::Device,
+    profile: &metal2vulkan::device::DeviceProfile,
     capabilities: &floor::Capabilities,
     counters: &Counters,
     (window, buffers, planes, inputs): (u32, u32, bool, bool),
@@ -2139,7 +2157,8 @@ unsafe fn objects(
     // SAFETY: the device is live.
     let made = unsafe { Done::new(device) }.and_then(|mut done| {
         // SAFETY: the device is live, with the floor's features.
-        let arrays = match unsafe { Arrays::new(device, counters, (buffers, planes, inputs)) } {
+        let arrays =
+            match unsafe { Arrays::new(device, profile, counters, (buffers, planes, inputs)) } {
             Ok(arrays) => arrays,
             Err(error) => {
                 // SAFETY: the completion objects are unused.
@@ -2224,6 +2243,8 @@ type Layouts = (
 
 /// The device's limits a dispatch or a render encoder's state is checked against.
 pub(crate) struct EncoderLimits {
+    /// Maximum draw count per indirect call, one without multiDrawIndirect.
+    pub(crate) indirect_draws: u32,
     /// `maxComputeWorkGroupCount`.
     pub(crate) max_group_count: [u32; 3],
     /// `maxComputeSharedMemorySize`.

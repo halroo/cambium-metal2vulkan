@@ -1270,6 +1270,27 @@ mod on_device {
         (device.core().dma_buf_dups_refused).store(refused, Ordering::Relaxed);
     }
 
+    /// Ask Vulkan independently whether a non-dedicated import can supply its own dma-buf.
+    fn reexports(device: &Device) -> bool {
+        let core = device.core();
+        let dma = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+        let info = vk::PhysicalDeviceExternalBufferInfo::default()
+            .usage(crate::floor::BUFFER_USAGE)
+            .handle_type(dma);
+        let mut props = vk::ExternalBufferProperties::default();
+        // SAFETY: the device belongs to the instance and supports the dma-buf import.
+        unsafe {
+            core.instance
+                .vk()
+                .get_physical_device_external_buffer_properties(core.physical, &info, &mut props);
+        }
+        let p = props.external_memory_properties;
+        let features = p.external_memory_features;
+        features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+            && !features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
+            && p.export_from_imported_handle_types.contains(dma)
+    }
+
     /// Whether `block`, a dma-buf's one import, holds its own duplicate of the dma-buf's fd
     /// (`memory::Block::dma_buf`).
     fn holds_duplicate(block: &Block) -> bool {
@@ -1281,13 +1302,12 @@ mod on_device {
     /// ([`Route::Explicit`]), in either arm ([`ARMS`]), a texture whose own import of the dma-buf
     /// finds no fd to spare is the counted copy under `OverCause::Allocations`, which
     /// `Buffer::texture_copy_cause` answers before it is made, its copies counted in
-    /// `Metrics::over_copies_allocations`: over a block whose import found no fd to spare, which
-    /// holds no duplicate of the dma-buf's fd, and over a block that holds its duplicate while the
-    /// texture's own duplicate finds none. With fds to spare again, the texture over the second
-    /// block is in place, and the answer `None`. Where they give the linear image
+    /// `Metrics::over_copies_allocations`. A block imported without a spare fd can still supply
+    /// the texture once an fd is available if Vulkan can re-export its memory. The fallback
+    /// needs both the block's duplicate and a spare fd at texture creation. For the linear image
     /// ([`Route::Linear`]), which takes no fd of its own, each texture is in place. The device
     /// tests' stand-in for a process with no fd to spare, `Core::dma_buf_dups_refused`, refuses
-    /// each duplicate while it is set ([`sparing_no_fd`]). A `BGRA8Unorm` 64x16 at the dma-buf's
+    /// each duplicate or re-export while set ([`sparing_no_fd`]). A `BGRA8Unorm` 64x16 at the dma-buf's
     /// first byte, its rows 256 bytes apart, as RADV takes a plane; its texels read exact in
     /// every form.
     #[test]
@@ -1322,9 +1342,9 @@ mod on_device {
                     refusing(&device, false);
                     return;
                 };
-                // A block holds a duplicate on a device that may lay the explicit image.
+                let lazy = reexports(&device);
                 let core = device.core();
-                let duplicates = core.exports.foreign && core.exports.modifiers;
+                let duplicates = core.exports.foreign && core.exports.modifiers && !lazy;
                 let held = (holds_duplicate(&spent), holds_duplicate(&spare));
                 assert_eq!(
                     held,
@@ -1352,7 +1372,7 @@ mod on_device {
                         "{name}: {arm}: BGRA8Unorm 64x16, pitch {pitch}, the block holds its \
                          duplicate: {holds}, the texture's own finds an fd: {spared}"
                     );
-                    let spends = routed == Route::Explicit && !(holds && spared);
+                    let spends = routed == Route::Explicit && !((holds || lazy) && spared);
                     let (want, cause_wanted) = match spends {
                         true => ("copied, Allocations", Some(crate::OverCause::Allocations)),
                         false => ("in place", None),
@@ -1728,26 +1748,20 @@ mod on_device {
         });
     }
 
-    /// Where a texture over a dma-buf may take the explicit modifier image (the device has the
-    /// foreign queue family and the modifier extension), each dma-buf import holds exactly one
-    /// duplicate of the dma-buf's fd, its own (`memory::Block::dma_buf`): an fd that names the
-    /// dma-buf, at a number no fd held just before the import. The fds a driver keeps of an
-    /// import are counted on a control import made in each arm ([`ARMS`]) with no fd to spare
-    /// (the device tests' stand-in, `Core::dma_buf_dups_refused`), whose block holds no
-    /// duplicate. Counted exactly against it, with the dma-buf's fd alone naming it before the
-    /// import: the import leaves the control's count and one; a texture over it in place over
-    /// the explicit image ([`Route::Explicit`]) adds the control's count, its own duplicate handed
-    /// to its own import as the dma-buf's fd is handed to the block's, and one over the linear
+    /// Count the driver's fds on a control import denied any runtime duplicate. A new
+    /// import must keep exactly that many where it can re-export, one more otherwise.
+    /// A texture over the explicit image adds the driver's count again. One over the linear
     /// image or copied adds none; the consumer's drop of the block and the buffer while the
     /// texture lives closes none; and once the texture is gone too and the import's release ran,
     /// none name the dma-buf. Over 200 iterations of the import, the texture read by a blit and
     /// their drops, the process's open fds are as many after the 100th as after the 200th.
     #[test]
-    fn a_dma_buf_import_holds_one_fd_of_its_own_while_it_or_a_texture_over_it_lives() {
+    fn a_dma_buf_import_holds_an_fd_only_where_it_cannot_reexport() {
         each_device(Label::DmaBufModifierFds, |name, _, device| {
             use std::os::fd::AsRawFd;
             let shape = SHAPES[0];
             let test = "dma_buf_modifier fds";
+            let lazy = reexports(&device);
             let core = device.core();
             if !(core.exports.foreign && core.exports.modifiers) {
                 println!("{test}: {name}: no foreign queue family or modifier extension; not run");
@@ -1817,16 +1831,21 @@ mod on_device {
                         let (_, held) = block.held().expect("a live block");
                         (held.dma_buf.as_ref()).map(AsRawFd::as_raw_fd)
                     };
-                    let duplicate = duplicate.expect("the block's duplicate");
-                    assert!(
-                        imported.contains(&duplicate) && !before.contains(&duplicate),
-                        "{what}: the block's duplicate {duplicate} names the dma-buf, a number no \
-                         fd held before the import ({before:?}, then {imported:?})"
+                    assert_eq!(
+                        duplicate.is_none(),
+                        lazy,
+                        "{what}: block fd, re-export {lazy}"
                     );
+                    if let Some(fd) = duplicate {
+                        assert!(
+                            imported.contains(&fd) && !before.contains(&fd),
+                            "{what}: a new duplicate {fd} of the dma-buf"
+                        );
+                    }
                     assert_eq!(
                         imported.len(),
-                        kept + 1,
-                        "{what}: the driver's {kept} and the block's duplicate ({imported:?})"
+                        kept + usize::from(!lazy),
+                        "{what}: driver fds {kept}, re-export {lazy}, held {imported:?}"
                     );
                     let buffer = (device.new_buffer(block.id, 0, len, None)).expect("a buffer");
                     let texture = (buffer.new_texture(&shape.descriptor(), Some(first), 0, pitch))

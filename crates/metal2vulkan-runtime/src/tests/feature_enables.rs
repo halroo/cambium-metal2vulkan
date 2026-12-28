@@ -212,6 +212,15 @@ fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop() 
     assert!(!capabilities.raster_order);
     let mut union = shader_enables(&capabilities);
 
+    let extensions = device.extensions.clone();
+    device
+        .extensions
+        .retain(|name| name.as_c_str() != ash::khr::vertex_attribute_divisor::NAME);
+    let older = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    let older = shader_enables(&older);
+    assert_eq!(union.features, older.features);
+    union.extensions.extend(older.extensions);
+    device.extensions = extensions;
     device.features.local_read.dynamic_rendering_local_read = vk::FALSE;
     let pass = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     assert!(!pass.feedback_loop);

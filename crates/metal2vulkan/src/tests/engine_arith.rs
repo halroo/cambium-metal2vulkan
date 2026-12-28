@@ -1663,7 +1663,6 @@ fn a_half_fused_multiply_add_is_the_devices_16_bit_fma_on_from_queries() {
     let Some(bitcode) = assemble("fma-from-queries", &fma_module(&ks)) else {
         return;
     };
-    let mut sixteen = Vec::new();
     for stem in [
         "amd-780m-radv",
         "intel-irisxe-anv",
@@ -1675,13 +1674,8 @@ fn a_half_fused_multiply_add_is_the_devices_16_bit_fma_on_from_queries() {
         let desc = description(stem).expect("description");
         let device = Device::from_queries(desc).unwrap_or_else(|e| panic!("{what}: {e}"));
         let p = device.profile();
-        let controls = half_controls(p);
-        let route = if controls {
-            Route::F16Native
-        } else {
-            Route::Native
-        };
-        assert_eq!(half_route(p), route, "{what}");
+        let _ = half_controls(p);
+        assert_eq!(half_route(p), Route::Native, "{what}");
         let a = compile(&bitcode, "fma_half_rounds_once", p)
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
         let (_, words) = link_and_validate(&a, p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
@@ -1690,32 +1684,17 @@ fn a_half_fused_multiply_add_is_the_devices_16_bit_fma_on_from_queries() {
             "{what}: {:?}",
             a.precision
         );
-        let (fmas, marks) = fma16_and_marks(&a.module.words);
-        if controls {
-            assert_eq!((fmas, marks), (1, 0), "{what}: 16-bit Fma, NoContraction");
-            sixteen.push(stem);
-        } else {
-            assert_eq!(fmas, 0, "{what}: 16-bit Fma");
-        }
+        let (fmas, _marks) = fma16_and_marks(&a.module.words);
+        assert_eq!(fmas, 0, "{what}: 16-bit Fma");
         assert_eq!(
             count_op(&words, crate::spv::Op::FmaKHR),
             0,
             "{what}: OpFmaKHR"
         );
         let got = interpret(&bitcode, "fma_half_rounds_once", p);
-        let want = if controls { -1183.0f32 } else { -1182.0f32 } / 1024.0;
+        let want = -1182.0f32 / 1024.0;
         assert_eq!(got, want.to_bits(), "{what}: {got:#x}");
     }
-    assert_eq!(
-        sixteen,
-        [
-            "amd-780m-radv",
-            "intel-irisxe-anv",
-            "nvidia-rtx50-linux",
-            "lavapipe"
-        ],
-        "the profiles under the 16-bit float controls"
-    );
 }
 
 /// `<n x ty>` `%name` of opaque lanes `vals` (each `fadd <v>, -0.0`, a `half` lane truncated

@@ -25,13 +25,12 @@
 //! float class without comparison and in normalized coordinates. Any other sampler of several
 //! static candidates beside a heap image is a switch-at-use over them, one arm per candidate.
 //!
-//! **Argument buffers' samplers** (the sampler half). A heap image sampled through a sampler loaded
-//! from an argument buffer reads `OpSampledImage` of its heap element and of the sampler's element
-//! in the set-1 sampler array of the use, both `NonUniform`, the sampler's resource ID its handle
-//! (`access::handle::emit_identity_sampler`); the sampling reads the sampler's word
-//! (`metal::sampler::SamplerWord`) where it tests its pixel coordinates ([`Pixel::Heap`]). A static
-//! texture sampled through a heap sampler is not implemented (`ArgumentBufferTextures`, its cause
-//! `HeapSamplerOnSlotTexture`).
+//! **Argument buffers' samplers** (the sampler half). A heap image or a static texture slot sampled
+//! through a sampler loaded from an argument buffer reads `OpSampledImage` of its heap or slot
+//! element and of the sampler's element in the set-1 sampler array of the use (`NonUniform` on the
+//! sampler array, the sampler's resource ID its handle, `access::handle::emit_identity_sampler`);
+//! the sampling reads the sampler's word (`metal::sampler::SamplerWord`) where it tests its pixel
+//! coordinates ([`Pixel::Heap`]).
 //!
 //! **The read sampler** (`air.get_read_sampler`) is what Metal's front end passes as the sampler
 //! operand of a texture `read`, which ignores it: it denotes no sampler state and carries no
@@ -142,7 +141,7 @@ mod shared;
 
 pub use constexpr::{address_modes, constexpr_desc, state_of, state_words};
 pub(crate) use emit::sampler_word;
-pub use emit::{hoisted_gradients, sampling_value};
+pub use emit::{emit_entry, hoisted_gradients, sampling_value};
 pub use select::{select_heap_sampling, select_sampling};
 pub(crate) use shared::{shared_value, Candidates};
 
@@ -153,7 +152,8 @@ use crate::air::abi::{AbiInt, ParamBinding, ParamRole};
 use crate::air::intrinsics::{AirIntrinsic, SamplerOp};
 use crate::air::ir::{Callee, Inst, InstId, InstKind, ValueId};
 use crate::error::{
-    Error, Feature, IdentityCause, InternalError, InternalKind, LowerFamily, Unsupported,
+    ArgumentBufferCause, Capability, Cause, Error, Feature, IdentityCause, InternalError,
+    InternalKind, LowerFamily, Unsupported,
 };
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{FamilyPlans, Plan, SelectCx};
@@ -235,6 +235,15 @@ pub struct HeapSamplerKey {
     pub compare: bool,
 }
 
+/// One use of an argument buffer's sampler on a static texture slot: texture slot `texture`
+/// sampled through a heap sampler handle, with comparison or without. Its identity image and
+/// sampler array are final once the slot's numeric type is ([`finish`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SlotHeapSamplerKey {
+    pub texture: u32,
+    pub compare: bool,
+}
+
 /// One use of a constexpr sampler array: heap group `group` sampled, with comparison or without,
 /// through the element of array `array` ([`SamplerPlan::arrays`]) a sampler handle chooses. Its
 /// binding is final once the group's numeric type is ([`finish`]).
@@ -289,6 +298,12 @@ pub enum Source {
         handle: ValueId,
         sampler: ValueId,
         key: HeapSamplerKey,
+    },
+    /// Texture slot `key.texture`'s element of its class's set-1 array, through element `sampler`
+    /// (a heap sampler handle's value) of the set-1 sampler array of `key`'s use.
+    SlotHeapSampler {
+        sampler: ValueId,
+        key: SlotHeapSamplerKey,
     },
     /// Element `handle` of the heap array of `key.group`, through element `sampler - first` (a
     /// constexpr sampler handle's value, [`ConstexprArray::first`]) of the constexpr sampler array
@@ -656,7 +671,10 @@ impl Sampling {
     /// sampler its operation too.
     pub fn name(&self) -> &'static str {
         let compares = matches!(self.op, SampleOp::Gather { dref: Some(_), .. });
-        if let Source::HeapSampler { .. } = self.source {
+        if matches!(
+            self.source,
+            Source::HeapSampler { .. } | Source::SlotHeapSampler { .. }
+        ) {
             return match &self.op {
                 SampleOp::Sample { .. } => "sampler.argument_sampler.sample",
                 SampleOp::PixelFetch { .. } => "sampler.argument_sampler.pixel_fetch",
@@ -805,6 +823,7 @@ impl Sampling {
                 32 + ARRAY_WORDS + pushed.saturating_mul(IDENTITY_ELEMENT_WORDS)
             }
             Source::HeapSampler { .. } => 56 + 2 * ENTRY_FIELD_WORDS,
+            Source::SlotHeapSampler { .. } => 24 + ENTRY_FIELD_WORDS,
         };
         // A `half` texel's exact rounding; the bicubic routines round their `half` result
         // themselves.
@@ -913,6 +932,11 @@ pub struct SamplerPlan {
     pub heap_samplers: BTreeSet<HeapSamplerKey>,
     /// The sampler array each reads, by its use, set by [`finish`].
     pub heap_sampler_decls: BTreeMap<HeapSamplerKey, SamplerUse>,
+    /// Every use of an argument buffer's sampler on a static texture slot.
+    pub slot_heap_samplers: BTreeSet<SlotHeapSamplerKey>,
+    /// Under the identity domains, each static texture slot's image and set-1 sampler array use
+    /// when sampled through an argument buffer's sampler, set by [`finish`].
+    pub slot_heap_identity: BTreeMap<SlotHeapSamplerKey, IdentitySampling>,
     /// The constexpr sampler arrays heap samplings choose among, by [`HeapArrayKey::array`].
     pub arrays: Vec<ConstexprArray>,
     /// Every use of a constexpr sampler array.
@@ -933,6 +957,10 @@ pub struct SamplerPlan {
     /// Under the identity domains, each combined binding's image and sampler, set by [`finish`]
     /// in place of its declaration ([`IdentitySampling`]).
     pub identity: BTreeMap<BindingKey, IdentitySampling>,
+    /// Each `(texture, sampler, lanes)` pair of a texture slot sampled through a runtime sampler
+    /// slot, whose pixel-coordinate scaling factor [`emit::emit_entry`] computes once behind its
+    /// uniform `pixel` branch.
+    pub pixel_pairs: BTreeMap<(u32, u32, u8), BindingKey>,
 }
 
 /// Under the identity domains, a texture slot sampled through a runtime sampler slot: the slot's
@@ -985,6 +1013,8 @@ fn plane_of(dim: Dim) -> u8 {
 pub struct Declared {
     /// The set-1 sampler array of each use of an argument buffer's sampler.
     pub heap_samplers: BTreeMap<HeapSamplerKey, GlobalId>,
+    /// The set-1 sampler array of each use of an argument buffer's sampler on a static texture slot.
+    pub slot_heap_samplers: BTreeMap<SlotHeapSamplerKey, GlobalId>,
     /// The `SamplerMinLevel` specialization constant (`u32`) of each runtime sampler slot a
     /// clamped LOD query outside a fragment function reads.
     pub min_levels: BTreeMap<u32, SValue>,
@@ -1130,6 +1160,79 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             SamplerUse::new(key.compare, texel != TexelClass::Float),
         );
     }
+    let mut slot_heap_identity = BTreeMap::new();
+    if !cx.families.sampler.slot_heap_samplers.is_empty() {
+        use crate::device::requirements::VkFeature;
+        let d = &cx.profile.fields().descriptors;
+        let mut missing = Vec::new();
+        for (has, f) in [
+            (d.runtime_descriptor_array, VkFeature::RuntimeDescriptorArray),
+            (d.partially_bound, VkFeature::DescriptorBindingPartiallyBound),
+            (
+                d.non_uniform_sampled_image,
+                VkFeature::ShaderSampledImageArrayNonUniformIndexing,
+            ),
+            (
+                d.update_after_bind_sampled_image,
+                VkFeature::DescriptorBindingSampledImageUpdateAfterBind,
+            ),
+        ] {
+            if !has {
+                missing.push(Capability::Feature(f));
+            }
+        }
+        if !missing.is_empty() {
+            return Err(Unsupported {
+                cause: Some(Cause::ArgumentBuffer(ArgumentBufferCause::HeapFeatures)),
+                ..Unsupported::needs_any_of(Feature::ArgumentBufferTextures, vec![missing])
+            }
+            .into());
+        }
+    }
+    for key in &cx.families.sampler.slot_heap_samplers {
+        let s = cx
+            .families
+            .texture
+            .slots
+            .get(&key.texture)
+            .ok_or_else(|| invariant("an argument sampler of an unplanned texture slot"))?;
+        let shape = s
+            .shape
+            .ok_or_else(|| invariant("a sampled texture slot without a shape"))?;
+        let texel = crate::lower::texture::image_class(s);
+        use crate::air::intrinsics::ImageDim as D;
+        let dim = match shape.dim {
+            D::D1 => Dim::D1,
+            D::D2 => Dim::D2,
+            D::D3 => Dim::D3,
+            D::Cube => Dim::Cube,
+            D::Buffer => return Err(invariant("a sampled texture buffer")),
+        };
+        let image = ImageDecl {
+            dim,
+            arrayed: shape.array,
+            multisampled: false,
+            depth: shape.depth,
+            usage: ImageUsage::Sampled,
+            format: crate::spv::ImageFormat::Unknown,
+            texel,
+            cube_as_array: false,
+            class: StorageImageClass::Identity,
+            level_views: None,
+            extended: None,
+            x_channel: false,
+        };
+        let refused = || Unsupported::identity(IdentityCause::TextureState);
+        let class = crate::lower::texture::identity_class(&image).ok_or_else(refused)?;
+        slot_heap_identity.insert(
+            *key,
+            IdentitySampling {
+                image,
+                class,
+                use_: SamplerUse::new(key.compare, texel != TexelClass::Float),
+            },
+        );
+    }
     // The bound format's treatment under the bicubic filter: a push field the consumer writes from
     // the bound texture, as for any slot's push field.
     for index in &cx.families.sampler.bicubic {
@@ -1152,6 +1255,7 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     cx.families.sampler.identity = identity;
     cx.families.sampler.heap_identity = heap_identity;
     cx.families.sampler.heap_sampler_decls = heap_sampler_decls;
+    cx.families.sampler.slot_heap_identity = slot_heap_identity;
     cx.families.sampler.heap_array_identity = heap_array_identity;
     Ok(())
 }
@@ -1162,7 +1266,9 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
 /// requirements.
 pub fn heap_layout_features(plan: &Plan) -> Vec<crate::device::requirements::VkFeature> {
     use crate::device::requirements::VkFeature;
-    if plan.families.sampler.heap_sampler_decls.is_empty() {
+    if plan.families.sampler.heap_sampler_decls.is_empty()
+        && plan.families.sampler.slot_heap_identity.is_empty()
+    {
         return Vec::new();
     }
     vec![
@@ -1204,6 +1310,31 @@ pub fn declare(
             }
         };
         d.heap_samplers.insert(*key, g);
+    }
+    for (key, i) in &plan.families.sampler.slot_heap_identity {
+        let use_ = i.use_;
+        let g = match arrays.get(&use_) {
+            Some(g) => *g,
+            None => {
+                let sampler = mb.ty(SType::Sampler)?;
+                let array = mb.ty(SType::RuntimeArray {
+                    elem: sampler,
+                    stride: None,
+                })?;
+                let g = mb.resource(
+                    ResourceSlot {
+                        stage: plan.stage,
+                        kind: ResourceKind::Heap(HandleClass::sampler(use_)),
+                        index: 0,
+                    },
+                    StorageClass::UniformConstant,
+                    array,
+                )?;
+                arrays.insert(use_, g);
+                g
+            }
+        };
+        d.slot_heap_samplers.insert(*key, g);
     }
     // One set-1 sampler array per use, a texture slot's sampling's, a
     // heap element's or a sampled cube's read by face (element 0, the default sampler:

@@ -134,6 +134,7 @@ use metal2vulkan::pipeline::{
 };
 use metal2vulkan::Budget;
 use std::ffi::CString;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
@@ -347,6 +348,8 @@ pub(crate) enum BindingStride {
 
 /// What a draw of a content supplies, from the translator.
 pub(crate) struct Draws {
+    /// Push offsets of a vertex buffer's low address word and its source selector.
+    pub(crate) draw_word: Option<(usize, usize)>,
     /// Each buffer slot a function uses: its function's table ([`VERTEX`], [`FRAGMENT`],
     /// [`OBJECT`] or [`MESH`]), its index and its access.
     pub(crate) buffers: Vec<(usize, u32, Access)>,
@@ -946,7 +949,8 @@ impl Bare {
         };
         for &twin in twins {
             for stage in &bare.stages {
-                match stage_module(core, stage, (content.samples, mesh), twin) {
+                match stage_module(core, stage, &bare.interface.push, (content.samples, mesh), twin)
+                {
                     Ok(module) if twin => made.1.push(module),
                     Ok(module) => made.0.push(module),
                     Err(error) => {
@@ -1732,6 +1736,7 @@ fn draws(
     let mut levels = Vec::new();
     let mut push_len = 0;
     let mut blocks = [None; TABLES];
+    let mut draw_word = None;
     let mut stencil_bit = None;
     for placement in &translated.push {
         let at = table(placement.stage)?;
@@ -1892,6 +1897,35 @@ fn draws(
                 // The execution range and the command a vertex function of a state made for
                 // indirect command buffers reads (`crate::indirect`).
                 PushField::IndirectRange if at == VERTEX => FieldValue::IndirectRange,
+                // Older modules use BaseInstance, which is constant across an entire draw.
+                // Keep their ordinary address path even when loaded from an external cache.
+                PushField::DrawBufferWord(_) if at == VERTEX => FieldValue::Word(0),
+                PushField::DrawBufferStride(slot) if at == VERTEX => {
+                    let Some(PushLoc::Push { offset: low }) = placement
+                        .fields
+                        .iter()
+                        .find(|f| f.field == PushField::SlotGuestBase(slot))
+                        .map(|f| f.loc)
+                    else {
+                        return Err(draw_input(DrawInputCause::PushField));
+                    };
+                    let DrawPlace::Push(selector) = offset else {
+                        return Err(draw_input(DrawInputCause::PushField));
+                    };
+                    // A larger draw can change the peers of a subgroup operation.
+                    use metal2vulkan::device::VkProperty;
+                    if pipeline.vertex_input.bindings.is_empty()
+                        && !pipeline.requirements.properties.iter().any(|p| {
+                            matches!(
+                                p,
+                                VkProperty::SubgroupStage(_) | VkProperty::SubgroupOperation(_)
+                            )
+                        })
+                    {
+                        draw_word = Some((low as usize, selector as usize));
+                    }
+                    FieldValue::Word(0)
+                }
                 PushField::IndirectSequence if at == VERTEX => FieldValue::IndirectSequence,
                 PushField::IndirectBase if at == VERTEX => FieldValue::IndirectBase,
                 // The bit a fragment function whose stencil output is drawn by bits keeps its
@@ -1957,6 +1991,7 @@ fn draws(
     let offsets = (blocks == [None; TABLES])
         .then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
     let draws = Draws {
+        draw_word,
         buffers,
         textures,
         queried,
@@ -2234,12 +2269,22 @@ fn lower_stages(
         lowerings.vertex = Some(*function.key().digest());
         lowered.vertex = StageSource::Compiled(function);
     }
-    // The keys' fragment inputs start its push fields at the vertex function's end, in the
-    // floor's one range.
+    // Runtime specializations may change the vertex push extent after key planning.
+    // Pack the fragment after the actual compiled vertex, including on cache hits.
     if let (Some(StageSource::Function(function)), Some(inputs)) =
         (&descriptor.fragment, &keys.fragment_inputs)
     {
         let of = TranslatorCall::FragmentLowering;
+        let packed;
+        let inputs = match &lowered.vertex {
+            StageSource::Compiled(vertex) if inputs.push_base != vertex.fragment_push_base() => {
+                let mut adjusted = inputs.clone();
+                adjusted.push_base = vertex.fragment_push_base();
+                packed = adjusted;
+                &packed
+            }
+            _ => inputs,
+        };
         let function = lower(core, function, inputs, budget, entries, of);
         let function = function.map_err(Error::translation)?;
         lowerings.fragment = Some(*function.key().digest());
@@ -2288,6 +2333,9 @@ fn lowered_content(
             .collect()
     };
     if let Some(inputs) = keys.vertex_inputs.as_mut() {
+        inputs.draw_buffer_word = descriptor.max_vertex_amplification_count == 1
+            && !descriptor.support_indirect_command_buffers
+            && !matches!(descriptor.fragment, Some(StageSource::Compiled(_)));
         inputs.word_bound_buffers = word_bound(Stage::Vertex, 0);
         inputs
             .storage_images
@@ -2540,7 +2588,7 @@ impl RenderCompiled {
                     handles = Some(handles.unwrap_or(false) | h);
                 }
             }
-            match stage_module(core, stage, (samples, mesh), false) {
+            match stage_module(core, stage, &pipeline.interface.push, (samples, mesh), false) {
                 Ok(module) => stages.push(module),
                 Err(error) => {
                     release(core, &stages);
@@ -2555,7 +2603,13 @@ impl RenderCompiled {
                 core.counters.count(Metric::WordContents);
                 let mut twin = Vec::new();
                 for stage in &pipeline.stages {
-                    match stage_module(core, stage, (samples, mesh), true) {
+                    match stage_module(
+                        core,
+                        stage,
+                        &pipeline.interface.push,
+                        (samples, mesh),
+                        true,
+                    ) {
                         Ok(module) => twin.push(module),
                         Err(error) => {
                             release(core, &stages);
@@ -2770,6 +2824,57 @@ impl RenderCompiled {
     /// disabled): a dynamic state each bind sets.
     pub(crate) fn discards(&self) -> bool {
         self.fixed.discard
+    }
+
+    /// Writes the captured attachment's fixed state from the same values as `make`.
+    pub(crate) fn describe_capture(
+        &self,
+        draw: &mut String,
+        color: usize,
+        topology: vk::PrimitiveTopology,
+        raster: Raster,
+    ) {
+        let fixed = &self.fixed;
+        if let Some(blend) = fixed.blends.get(color) {
+            let logic_op = fixed.logic_op;
+            let _ = writeln!(
+                draw,
+                "color slot={color} blend_enable={} blend_active={} write_mask={:#x} \
+                 src_color={} dst_color={} color_op={} src_alpha={} dst_alpha={} alpha_op={} \
+                 logic_op_enable={} logic_op={}",
+                blend.blend_enable != vk::FALSE,
+                blend.blend_enable != vk::FALSE && logic_op.is_none(),
+                blend.color_write_mask.as_raw(),
+                blend.src_color_blend_factor.as_raw(),
+                blend.dst_color_blend_factor.as_raw(),
+                blend.color_blend_op.as_raw(),
+                blend.src_alpha_blend_factor.as_raw(),
+                blend.dst_alpha_blend_factor.as_raw(),
+                blend.alpha_blend_op.as_raw(),
+                logic_op.is_some(),
+                logic_op.unwrap_or(vk::LogicOp::CLEAR).as_raw(),
+            );
+        }
+        let polygons = matches!(
+            self.class(topology),
+            vk::PrimitiveTopology::TRIANGLE_LIST | vk::PrimitiveTopology::PATCH_LIST
+        );
+        let polygon_mode = match polygons && raster.lines {
+            true => vk::PolygonMode::LINE,
+            false => vk::PolygonMode::FILL,
+        };
+        let _ = writeln!(
+            draw,
+            "raster polygon_mode={} depth_clamp={} raster_samples={} alpha_to_coverage={} \
+             alpha_to_one={} sample_mask_explicit={} sample_mask_word0={:#010x}",
+            polygon_mode.as_raw(),
+            raster.clamp,
+            fixed.samples.as_raw(),
+            fixed.alpha_to_coverage,
+            fixed.alpha_to_one,
+            fixed.sample_mask.is_some(),
+            fixed.sample_mask.unwrap_or(u32::MAX),
+        );
     }
 
     /// The `VkPipeline` of the content for draws of `topology`'s class, a point, line or triangle
@@ -3505,6 +3610,7 @@ impl RenderCompiled {
 fn stage_module(
     core: &Core,
     stage: &metal2vulkan::pipeline::StageModule,
+    push: &[metal2vulkan::pipeline::PushPlacement],
     (samples, mesh): (u32, Option<MeshThreads>),
     words: bool,
 ) -> Result<Module, Error> {
@@ -3532,6 +3638,14 @@ fn stage_module(
         values.push((constant.id, u64::from(value)));
     }
     let words = specialize(&stage.spirv, &values).map_err(Error::translation)?;
+    let presets = push
+        .iter()
+        .find(|placement| metal2vulkan::device::vk_stage(placement.stage) == stage.stage)
+        .map(|placement| {
+            crate::presets::stage_push_presets(core.translator.profile(), &placement.fields)
+        })
+        .unwrap_or_default();
+    let words = crate::presets::promote_spirv_samplers(words, &presets);
     // The translator's entry points hold no NUL; one that did would name no entry point.
     let Ok(entry) = CString::new(stage.entry_point.as_str()) else {
         return Err(Error::Unsupported(Gap::RenderPipeline {

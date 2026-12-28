@@ -55,7 +55,9 @@
 //!    unrolled where it runs at most 25 times with the loops nested in it, and kept, so the
 //!    offset is a constant; then one whose counter decides a branch of its body is unrolled
 //!    within fixed ceilings, and SCCP runs again over the copies; that result is kept where it is
-//!    no larger than the loops it replaces (`unroll`). **Private reach**: then each private array
+//!    no larger than the loops it replaces (`unroll`). Short floating-point recurrences with a
+//!    dynamic trip count run in groups of eight followed by their original scalar loop
+//!    (`partial_unroll`). **Private reach**: then each private array
 //!    of nested arrays whose every index the constants bound (constants, and the counters of loops
 //!    whose trip count they decide), and whose address reaches only element accesses, is allocated
 //!    as far as those indices reach; one index with no bound keeps its declared type (`reach`).
@@ -142,6 +144,7 @@ mod matmul2d;
 pub mod opencl;
 mod opencl_1d;
 mod out;
+mod partial_unroll;
 mod pieces;
 mod prune;
 mod rate_map;
@@ -688,16 +691,17 @@ pub fn specialize_dynamic(
     // offset of their body, in nests of at most `unroll::OFFSET_TRIPS` runs, and kept: every
     // offset is then a constant. SCCP after each round folds the copies' offsets.
     let mut grown = 0;
-    for _ in 0..unroll::ROUNDS {
-        let offsets = (&mut grown, unroll::Decides::Offset);
-        let Some(unrolled) = unroll::round(&body, &mut parts, offsets, m)? else {
-            break;
-        };
-        let solved = solve(&unrolled, &mut parts, &fcs, &name, m)?;
-        unrolled.release(m);
-        body.release(m);
-        body = solved.body;
-        undefined_reads.extend(solved.reads);
+    for decides in [unroll::Decides::Offset, unroll::Decides::TextureTap] {
+        for _ in 0..unroll::ROUNDS {
+            let Some(unrolled) = unroll::round(&body, &mut parts, (&mut grown, decides), m)? else {
+                break;
+            };
+            let solved = solve(&unrolled, &mut parts, &fcs, &name, m)?;
+            unrolled.release(m);
+            body.release(m);
+            body = solved.body;
+            undefined_reads.extend(solved.reads);
+        }
     }
     // Loops whose trip count the constants decided, unrolled where their counters decide a branch
     // of their body; SCCP after each round folds what the copies decide. The unrolled body is
@@ -730,6 +734,7 @@ pub fn specialize_dynamic(
             unrolled.release(m);
         }
     }
+    partial_unroll::expand(&mut body, &mut parts, m)?;
     // Each private array of nested arrays allocated as far as its accesses reach, where the
     // constants bound every index of it.
     let body = reach::narrow(body, &mut parts, func, m)?;

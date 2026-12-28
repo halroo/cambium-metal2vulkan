@@ -8,6 +8,9 @@
 //! usage; or through the image's shadow, one copy before each, the rendering ended and begun
 //! again around it. Every form is counted.
 
+#[cfg(all(target_os = "linux", any(m2v_gpu, m2v_cpu_icd)))]
+pub(super) mod dma_buf;
+
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
     use crate::floor::ATTACHMENT_READ_EXTENSIONS;

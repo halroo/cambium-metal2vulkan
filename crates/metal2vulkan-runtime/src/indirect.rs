@@ -1,7 +1,9 @@
-//! Metal's indirect command buffers of plain, indexed, patch or indexed patch draws
-//! (`MTLIndirectCommandBuffer`), on `VK_EXT_device_generated_commands` ([`crate::dgc`]).
+//! Metal's indirect command buffers. Inherited compute dispatches use [`IndirectDispatchLayout`]
+//! and need only a zero fill to reset them. Triangles that inherit buffers also reset to zero.
+//! Their vertex shader pulls indices for indexed commands in a single indirect draw stream.
+//! Draws with their own bindings use `VK_EXT_device_generated_commands` ([`crate::dgc`]).
 //!
-//! A buffer is its records, in a Private block the runtime takes, laid out as `metal2vulkan`'s
+//! A generated-command buffer is its records, in a Private block the runtime takes, laid out as `metal2vulkan`'s
 //! [`IndirectDrawLayout`] names: a header, then one command a stride. A kernel's encoding writes
 //! them through the buffer's `gpuResourceID`, the header's device address, which the consumer's
 //! argument encoder writes into the `command_buffer` member; an execution
@@ -27,12 +29,12 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use metal2vulkan::metal::TessellationControlPointIndexType;
-use metal2vulkan::pipeline::IndirectDrawLayout;
+use metal2vulkan::pipeline::{IndirectDispatchLayout, IndirectDrawLayout};
 
 use crate::counters::{Gauge, Metric, Site};
 use crate::device::{lock, Core};
 use crate::dgc::{self, Dgc};
-use crate::error::{Error, Gap, IndirectCommandsKind};
+use crate::error::{Error, Gap, IndirectCommandsKind, Refusal};
 use crate::fault::RangeKind;
 use crate::floor::IndirectCommandLimits;
 use crate::kernel_map::Lru;
@@ -128,23 +130,18 @@ impl std::ops::BitOr for IndirectCommandType {
     }
 }
 
-/// `MTLIndirectCommandBufferDescriptor`, of the properties the runtime reads. Built: commands of
-/// any of [`IndirectCommandType::DRAW`], [`IndirectCommandType::DRAW_INDEXED`],
-/// [`IndirectCommandType::DRAW_PATCHES`] and [`IndirectCommandType::DRAW_INDEXED_PATCHES`], one or
-/// several, that inherit the executing encoder's pipeline state and bind their own buffers; every
-/// other answer is [`Gap::IndirectCommandBuffers`] at [`Device::new_indirect_command_buffer`]. The
-/// render states the commands draw with are the executing encoder's, whatever Metal's `inherit*`
-/// properties say, as an M4's commands draw with them.
+/// `MTLIndirectCommandBufferDescriptor`. Draws inherit the pipeline. Triangles can also inherit the encoder's buffers.
+/// Compute commands inherit both the pipeline and buffers. Execute them on a compute encoder
+/// with a pipeline made with `supportIndirectCommandBuffers` enabled.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IndirectCommandBufferDescriptor {
     /// `commandTypes`.
     pub command_types: IndirectCommandType,
-    /// `inheritPipelineState`: commands draw with the executing encoder's pipeline state. Metal's
+    /// `inheritPipelineState`: commands use the executing encoder's pipeline state. Metal's
     /// default is false; the runtime builds true alone.
     pub inherit_pipeline_state: bool,
-    /// `inheritBuffers`: commands draw with the executing encoder's buffers. The runtime builds
-    /// false alone.
+    /// `inheritBuffers`: commands use the executing encoder's buffers.
     pub inherit_buffers: bool,
     /// `maxVertexBufferBindCount`: the vertex buffer slots below which a command binds buffers,
     /// at most 31.
@@ -162,9 +159,8 @@ impl IndirectCommandBufferDescriptor {
     }
 }
 
-/// `MTLIndirectCommandBuffer`: a buffer of plain, indexed, patch or indexed patch draw commands,
-/// the handle of its records. Clones are the same buffer. Its records live while a handle, or a command buffer that
-/// uses it, holds them.
+/// `MTLIndirectCommandBuffer`: a buffer of draw or dispatch records. Clones share the records,
+/// which live while a handle or a command buffer that uses them holds them.
 #[derive(Clone)]
 pub struct IndirectCommandBuffer {
     inner: Arc<IcbInner>,
@@ -173,9 +169,25 @@ pub struct IndirectCommandBuffer {
 struct IcbInner {
     core: Arc<Core>,
     records: Arc<Block>,
-    layout: IndirectDrawLayout,
-    draws: CommandDraws,
+    format: CommandFormat,
     capacity: u32,
+}
+
+#[derive(Clone, Copy)]
+enum CommandFormat {
+    Draw(IndirectDrawLayout, CommandDraws, bool),
+    Dispatch,
+}
+
+/// Only a draw ICB can enter the render encoder's execution path.
+#[derive(Clone, Copy)]
+pub(crate) struct DrawRecords<'a> {
+    pub(crate) records: &'a Arc<Block>,
+    pub(crate) layout: IndirectDrawLayout,
+    pub(crate) draws: CommandDraws,
+    /// A zero-slot stream read by the vertex shader, with the encoder's bindings.
+    pub(crate) inherited: bool,
+    pub(crate) capacity: u32,
 }
 
 /// The kind of draw a buffer's commands make, which picks its command layout's draw token.
@@ -342,14 +354,35 @@ impl IndirectCommandBuffer {
         &self.inner.records
     }
 
-    /// Its records' layout.
-    pub(crate) fn layout(&self) -> IndirectDrawLayout {
-        self.inner.layout
+    /// The draw view, absent for a buffer of dispatches.
+    pub(crate) fn draw_records(&self) -> Option<DrawRecords<'_>> {
+        let CommandFormat::Draw(layout, draws, inherited) = self.inner.format else {
+            return None;
+        };
+        Some(DrawRecords {
+            records: self.records(),
+            layout,
+            draws,
+            inherited,
+            capacity: self.size(),
+        })
     }
 
-    /// The kinds of draw its commands may make.
-    pub(crate) fn draws(&self) -> CommandDraws {
-        self.inner.draws
+    pub(crate) fn for_render(&self) -> Result<DrawRecords<'_>, Error> {
+        self.draw_records()
+            .ok_or(Error::Refused(Refusal::DispatchInRender))
+    }
+
+    fn new(core: &Arc<Core>, records: Arc<Block>, format: CommandFormat, capacity: u32) -> Self {
+        core.counters.rise(Gauge::IndirectCommandBuffers);
+        Self {
+            inner: Arc::new(IcbInner {
+                core: Arc::clone(core),
+                records,
+                format,
+                capacity,
+            }),
+        }
     }
 }
 
@@ -1152,27 +1185,53 @@ unsafe fn make_region(core: &Core, size: u64, bits: u32) -> Result<Region, Error
     Ok(Region { address, ..region })
 }
 
+/// The header and the reset records occupy disjoint, four-byte aligned ranges.
+fn zero_records(
+    core: &Arc<Core>,
+    capacity: u32,
+    header: &[u8],
+    bytes: u64,
+) -> Result<Arc<Block>, Error> {
+    if capacity == 0 || bytes > core.max_block_len {
+        return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
+            kind: IndirectCommandsKind::Capacity,
+        }));
+    }
+    let memory = core.take_memory(MemoryClass::Private, bytes, Site::PrivateTake)?;
+    let records = Arc::new(Block::new(memory, Arc::clone(core)));
+    let (destination, base) = records.memory.range(0);
+    let start = header.len() as u64;
+    let held = [Held::Block(Arc::clone(&records))];
+    core.work.upload(core, None, held, |device, upload| {
+        // SAFETY: the upload keeps the transfer destination. The header and the nonempty
+        // command range together cover the allocation, excluding any allocator padding.
+        unsafe {
+            device.cmd_update_buffer(upload, destination, base, header);
+            device.cmd_fill_buffer(upload, destination, base + start, bytes - start, 0);
+        }
+    })?;
+    Ok(records)
+}
+
 impl Device {
     /// `newIndirectCommandBufferWithDescriptor:maxCommandCount:options:`: a buffer of
-    /// `max_command_count` plain, indexed, patch or indexed patch draw commands, of the kinds the
-    /// descriptor's types name, one or several, its
-    /// records in a Private block the runtime takes (the options' storage mode is not read: the
-    /// CPU encodes no command). Its commands are
-    /// reset, each drawing nothing, by copies from the device's template of its layout in the
-    /// upload of the next commit, ahead of every command buffer committed after the call; its
-    /// header is written there too.
+    /// `max_command_count` draws or inherited dispatches in a Private block. The next upload
+    /// writes the header and resets every command before use. Draws that bind their own
+    /// buffers take their layout's reset template. Inherited triangles and dispatches
+    /// start with zero records and need no draw extension.
     ///
-    /// Err: [`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::Extension`] on a device
-    /// without the extension, [`IndirectCommandsKind::CommandTypes`] for no type or a type past
-    /// the four draws' (mesh draws, dispatches),
+    /// Err: [`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::Extension`] for draws with their own bindings
+    /// without the extension, [`IndirectCommandsKind::CommandTypes`] for an empty, mixed
+    /// draw/dispatch or otherwise unsupported set, [`IndirectCommandsKind::ComputeBindings`]
+    /// for dispatches that set their own buffers,
     /// [`IndirectCommandsKind::TessellationStages`] for patch draws alone on a device whose
     /// executions do not run the tessellation stages (a buffer of other draws too is refused at an
     /// execution of patches), [`IndirectCommandsKind::CommandPipelines`] for commands
     /// that set their own
-    /// pipeline state, [`IndirectCommandsKind::InheritedBuffers`] for commands that draw with the
-    /// encoder's buffers, [`IndirectCommandsKind::BindCount`] for more than 31 vertex or fragment
+    /// pipeline state, [`IndirectCommandsKind::InheritedBuffers`] for patch commands that inherit
+    /// the encoder's buffers, [`IndirectCommandsKind::BindCount`] for more than 31 vertex or fragment
     /// buffers, [`IndirectCommandsKind::Capacity`] for a count of 0 or past the device's
-    /// `maxIndirectSequenceCount`; [`Refusal::InScheduledHandler`](crate::Refusal::InScheduledHandler);
+    /// `maxIndirectSequenceCount` for generated draws or maximum block size for inherited records; [`Refusal::InScheduledHandler`](crate::Refusal::InScheduledHandler);
     /// [`Error::Quiesced`]; what taking the records' block returns; [`Error::Vulkan`] where the
     /// upload's command buffer cannot be made.
     pub fn new_indirect_command_buffer(
@@ -1186,12 +1245,57 @@ impl Device {
         }
         crate::command::not_in_scheduled_handler()?;
         let refuse = |kind| Err(Error::Unsupported(Gap::IndirectCommandBuffers { kind }));
-        let Some(indirect) = &core.indirect else {
-            return refuse(IndirectCommandsKind::Extension);
-        };
         let types = descriptor.command_types;
+        let dispatches = IndirectCommandType::CONCURRENT_DISPATCH
+            | IndirectCommandType::CONCURRENT_DISPATCH_THREADS;
+        if types.bits() != 0 && types.bits() & !dispatches.bits() == 0 {
+            if !descriptor.inherit_pipeline_state {
+                return refuse(IndirectCommandsKind::CommandPipelines);
+            }
+            if !descriptor.inherit_buffers {
+                return refuse(IndirectCommandsKind::ComputeBindings);
+            }
+            let records = zero_records(
+                core,
+                max_command_count,
+                &IndirectDispatchLayout::header(max_command_count),
+                IndirectDispatchLayout::command(max_command_count),
+            )?;
+            return Ok(IndirectCommandBuffer::new(
+                core,
+                records,
+                CommandFormat::Dispatch,
+                max_command_count,
+            ));
+        }
         let Some(draws) = CommandDraws::of(types) else {
             return refuse(IndirectCommandsKind::CommandTypes { types });
+        };
+        if descriptor.inherit_buffers {
+            if !descriptor.inherit_pipeline_state {
+                return refuse(IndirectCommandsKind::CommandPipelines);
+            }
+            if draws.holds(CommandDraw::Patches) || draws.holds(CommandDraw::IndexedPatches) {
+                return refuse(IndirectCommandsKind::InheritedBuffers);
+            }
+            let layout = IndirectDrawLayout::new(0, 0).expect("zero slots");
+            let header =
+                IndirectDrawLayout::inherited_header(max_command_count, core.ring.nil(core)?);
+            let records = zero_records(
+                core,
+                max_command_count,
+                &header,
+                layout.bytes(max_command_count),
+            )?;
+            return Ok(IndirectCommandBuffer::new(
+                core,
+                records,
+                CommandFormat::Draw(layout, draws, true),
+                max_command_count,
+            ));
+        }
+        let Some(indirect) = &core.indirect else {
+            return refuse(IndirectCommandsKind::Extension);
         };
         // A buffer whose every kind draws patches: no execution on the device draws it. One that
         // holds plain or indexed draws too is refused at an execution of patches.
@@ -1200,9 +1304,6 @@ impl Device {
         }
         if !descriptor.inherit_pipeline_state {
             return refuse(IndirectCommandsKind::CommandPipelines);
-        }
-        if descriptor.inherit_buffers {
-            return refuse(IndirectCommandsKind::InheritedBuffers);
         }
         let Some(layout) = IndirectDrawLayout::new(
             descriptor.max_vertex_buffer_bind_count,
@@ -1243,15 +1344,11 @@ impl Device {
                 device.cmd_copy_buffer(upload, source, destination, &regions);
             }
         })?;
-        core.counters.rise(Gauge::IndirectCommandBuffers);
-        Ok(IndirectCommandBuffer {
-            inner: Arc::new(IcbInner {
-                core: Arc::clone(core),
-                records,
-                layout,
-                draws,
-                capacity: max_command_count,
-            }),
-        })
+        Ok(IndirectCommandBuffer::new(
+            core,
+            records,
+            CommandFormat::Draw(layout, draws, false),
+            max_command_count,
+        ))
     }
 }

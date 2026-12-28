@@ -73,6 +73,61 @@ pub(crate) struct Query {
     index: u32,
 }
 
+impl Query {
+    /// Begins a precise occlusion query. The runtime's device floor enables this feature.
+    ///
+    /// # Safety
+    /// The command buffer is inside rendering, holds the reset query, and has no active
+    /// occlusion query.
+    pub(crate) unsafe fn begin(self, device: &ash::Device, command: vk::CommandBuffer) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            device.cmd_begin_query(
+                command,
+                self.pool,
+                self.index,
+                vk::QueryControlFlags::PRECISE,
+            )
+        };
+    }
+
+    /// Ends the query inside the same rendering.
+    ///
+    /// # Safety
+    /// The command buffer began this query in its current rendering, and it is still active.
+    pub(crate) unsafe fn end(self, device: &ash::Device, command: vk::CommandBuffer) {
+        // SAFETY: the caller's contract.
+        unsafe { device.cmd_end_query(command, self.pool, self.index) };
+    }
+
+    /// Copies a run of consecutive 64-bit results beginning at this query.
+    ///
+    /// # Safety
+    /// The command buffer records outside rendering; it holds the pool with all `count`
+    /// queries ended and the transfer destination with `count` aligned words from `offset`.
+    pub(crate) unsafe fn copy(
+        self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        count: u32,
+        (buffer, offset): (vk::Buffer, u64),
+    ) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            device.cmd_copy_query_pool_results(
+                command,
+                self.pool,
+                self.index,
+                count,
+                buffer,
+                offset,
+                8,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        };
+    }
+}
+
 /// The device's occlusion query pools that no command buffer holds: at most [`FREE_POOLS`], every
 /// query of each reset. Every pool alive is counted ([`Gauge::OcclusionPools`]).
 pub(crate) struct OcclusionPools {
@@ -421,7 +476,7 @@ impl Results {
         {
             // SAFETY: by the caller; the query was reset on the host before any submission of it,
             // and no other query is active.
-            unsafe { begin(device, command, *query) };
+            unsafe { query.begin(device, command) };
             *begun = true;
         }
     }
@@ -443,9 +498,9 @@ impl Results {
         // SAFETY: by the caller; a query no draw began is reset, and no other is active.
         unsafe {
             if !begun {
-                begin(device, command, query);
+                query.begin(device, command);
             }
-            device.cmd_end_query(command, query.pool, query.index);
+            query.end(device, command);
         }
         if !segment.summed {
             self.copied.push((segment.offset, query));
@@ -470,22 +525,10 @@ impl Results {
         command: vk::CommandBuffer,
         (buffer, at, address): (vk::Buffer, u64, u64),
     ) {
-        let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
         let device = &core.device;
         for (first, count, offset) in runs(&self.copied) {
             // SAFETY: by the caller; the queries are ended, and their run lies in their pool.
-            unsafe {
-                device.cmd_copy_query_pool_results(
-                    command,
-                    first.pool,
-                    first.index,
-                    count,
-                    buffer,
-                    at + offset,
-                    8,
-                    flags,
-                )
-            };
+            unsafe { first.copy(device, command, count, (buffer, at + offset)) };
         }
         if let Some(sums) = &self.sums {
             // SAFETY: by the caller.
@@ -678,22 +721,4 @@ impl Sums {
             building.count_by(Metric::VisibilityResultsSummed, page.records.len() as u64);
         }
     }
-}
-
-/// Begins `query`, precise.
-///
-/// # Safety
-///
-/// `command` is inside a rendering, and keeps the query's pool until it retires; the query is
-/// reset, and no other occlusion query is active.
-unsafe fn begin(device: &ash::Device, command: vk::CommandBuffer, query: Query) {
-    // SAFETY: by the caller; the floor enables `occlusionQueryPrecise`.
-    unsafe {
-        device.cmd_begin_query(
-            command,
-            query.pool,
-            query.index,
-            vk::QueryControlFlags::PRECISE,
-        )
-    };
 }

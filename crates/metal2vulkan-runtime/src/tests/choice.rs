@@ -11,7 +11,7 @@
 
 use crate::encoder::{choose, image_tile, Choice, Direct, Dispatch, Module};
 use crate::floor::{WORKGROUP_INVOCATIONS, WORKGROUP_SIZE};
-use crate::pipeline::{Form, Partial, SQUARE};
+use crate::pipeline::{Form, Partial, BUFFER_TILE_2D, SQUARE};
 use metal2vulkan::pipeline::{grid_tile, DEEP_THREADGROUP, GRID_TILE_THREADS};
 
 /// A `dispatchThreads` grid of `threads` in threadgroups of `size`.
@@ -33,15 +33,15 @@ fn over(threads: [u32; 3], shape: [u32; 3]) -> ([u32; 3], [u32; 3], bool) {
     )
 }
 
-/// An image-only kernel's grid one deep runs its whole module in 16x16x1 workgroups, which its
+/// An image-only kernel's grid one deep runs its whole module in `SQUARE` workgroups, which its
 /// regions carry, so its pipeline's `MultiRegion` is 0 and the kernel reads no tile: whole where
 /// they divide the grid, flagged where they do not.
 #[test]
 fn an_image_only_kernels_grid_one_deep_runs_in_square_workgroups() {
     for (threads, groups, ragged) in [
-        ([1984, 1088, 1], [124, 68, 1], false),
-        ([100, 60, 1], [7, 4, 1], true),
-        ([300, 1, 1], [19, 1, 1], true),
+        ([1984, 1088, 1], [248, 136, 1], false),
+        ([100, 60, 1], [13, 8, 1], true),
+        ([300, 1, 1], [38, 1, 1], true),
     ] {
         let choice = choose(
             &Form::Square,
@@ -132,8 +132,8 @@ fn an_image_only_kernels_tile_follows_the_threadgroups_depth() {
     }
 }
 
-/// A kernel that is not image-only runs every grid, one deep or deeper, in the tiles its regions
-/// carry, on its tiles' one pipeline.
+/// A non-image tiling kernel runs 2D grids one deep in `SQUARE` workgroups on its whole module,
+/// and 1D or deeper grids in the tiles its regions carry on its tiles pipeline.
 #[test]
 fn a_tiling_kernel_runs_every_grid_in_its_regions_tiles() {
     for threads in [
@@ -145,21 +145,47 @@ fn a_tiling_kernel_runs_every_grid_in_its_regions_tiles() {
         [128, 128, 64],
         [7, 5, 3],
     ] {
-        let tile = grid_tile(threads);
         let choice = choose(
-            &Form::Tiled,
+            &Form::Tiled { images: false },
             Some(threads_of(threads, [32, 1, 1])),
             [32, 1, 1],
         );
-        assert_eq!(
-            choice,
+        let expected = if threads[1] > 1 && threads[2] == 1 {
+            Choice {
+                module: Module::Whole,
+                local: BUFFER_TILE_2D,
+                nominal: BUFFER_TILE_2D,
+                direct: Some(over(threads, BUFFER_TILE_2D)),
+            }
+        } else {
+            let tile = grid_tile(threads);
             Choice {
                 module: Module::Tiles,
                 local: [GRID_TILE_THREADS, 1, 1],
                 nominal: tile,
                 direct: Some(over(threads, tile)),
+            }
+        };
+        assert_eq!(choice, expected, "{threads:?}");
+        let img_tile = if threads[2] == 1 {
+            SQUARE
+        } else {
+            image_tile(threads, [16, 16, 1])
+        };
+        let img_choice = choose(
+            &Form::Tiled { images: true },
+            Some(threads_of(threads, [16, 16, 1])),
+            [16, 16, 1],
+        );
+        assert_eq!(
+            img_choice,
+            Choice {
+                module: Module::Whole,
+                local: img_tile,
+                nominal: img_tile,
+                direct: Some(over(threads, img_tile)),
             },
-            "{threads:?}"
+            "images {threads:?}"
         );
     }
 }
@@ -176,7 +202,8 @@ fn an_observing_kernel_and_an_indirect_dispatch_run_at_their_own_size() {
     let ragged = choose(&sized, Some(threads_of([60, 64, 1], [8, 8, 1])), [8, 8, 1]);
     assert_eq!(ragged.module, Module::Partial);
     for form in [
-        Form::Tiled,
+        Form::Tiled { images: false },
+        Form::Tiled { images: true },
         Form::Square,
         Form::Sized {
             partial: Partial::Absent,
@@ -221,7 +248,8 @@ fn a_threadgroup_deeper_than_the_floor_runs_as_one_row() {
     for threads in [[4, 16, 320], [64, 64, 1], [1, 1, 1024]] {
         let direct = Some(threads_of(threads, size));
         for form in [
-            Form::Tiled,
+            Form::Tiled { images: false },
+            Form::Tiled { images: true },
             Form::Square,
             Form::Sized {
                 partial: Partial::Absent,

@@ -19,7 +19,7 @@ use crate::pipeline::{
 use crate::spirv::ir::TypedModule;
 
 /// `text` assembled by `llvm-as`, or `None` (printed as skipped) where the tool is missing.
-fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
+pub(super) fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "m2v-binder-{}-{}-{name}",

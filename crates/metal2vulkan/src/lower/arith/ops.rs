@@ -11,7 +11,7 @@ use crate::spirv::builder::ops::arith::RemainderSign;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, TypeRule};
 use crate::spirv::ids::{TypeId, Value};
-use crate::spirv::ir::{BinOp, ConstBits, Constant, Contraction, ConvOp, GlslOp, Type, UnOp};
+use crate::spirv::ir::{BinOp, ConstBits, Constant, Contraction, ConvOp, Type, UnOp};
 
 /// The all-ones value of `bits` bits.
 pub fn ones(bits: u8) -> u64 {
@@ -268,8 +268,8 @@ pub fn float_binary(
 pub const F16: &str = "arith.float.f16";
 
 /// An upper estimate of the SPIR-V words of one [`f16_binary`] on form `f`: the two narrowing
-/// conversions, the instruction (a product: the `Fma` and its `-0.0`), its decoration, and the
-/// widening, with the 16-bit types' and constant's share.
+/// conversions, the instruction, its `NoContraction` decoration, and the widening, with the
+/// 16-bit types' share.
 pub fn f16_binary_words(f: Form) -> u32 {
     32 + 4 * u32::from(f.lanes)
 }
@@ -292,33 +292,27 @@ pub fn f16_binary_words(f: Form) -> u32 {
 /// (the double rounding is innocuous). A NaN's bits are the device's, as the controlled rounding's
 /// are.
 ///
-/// The instruction takes the AIR's own contraction, as `float` arithmetic does
-/// ([`float_binary`]): one whose flags carry both `contract` and `reassoc`
-/// (`Contraction::Allowed`) is undecorated, a product a plain `OpFMul`, and the device's compiler
-/// groups and fuses it with its neighbours as it chooses. Any other (`Contraction::Forbidden`) is kept apart: a sum or
-/// difference decorated `NoContraction` (SPIRV-Cross writes its `[[clang::optnone]]` `spvFAdd` or
-/// `spvFSub`), a product as `Fma(a, b, -0.0)` decorated `NoContraction`, the product's value
-/// whether the device fuses it or not; a `NoContraction` `OpFMul`, which SPIRV-Cross writes as
-/// `fma(l, r, 0)`, answers `+0` for a `-0` product.
+/// Every 16-bit `OpFAdd`, `OpFSub` and `OpFMul` is decorated `NoContraction` (even under fast math,
+/// which permits keeping each operation's IEEE-rounded `half` result), and a kept product is a
+/// `NoContraction` `OpFMul` rather than `Fma(a, b, -0.0)` (profiles without the 16-bit float
+/// controls, including MoltenVK's SPIRV-Cross, take [`float_binary`] instead): a workaround for a
+/// Mesa ANV compiler defect on Intel Gen9 (`mad(32) ... HF { align16 }` in SIMD32 shaders leaves
+/// the upper 16 lanes unwritten whenever NIR emits or fuses a 16-bit `ffma`).
 pub fn f16_binary(
     fb: &mut FunctionBuilder<'_>,
     op: AirBin,
     lanes: u8,
-    contract: Contraction,
+    _contract: Contraction,
     a: Value,
     b: Value,
 ) -> BResult<Value> {
     let (h, w) = (float_ty(fb, lanes, 16)?, float_ty(fb, lanes, 32)?);
     let x = fb.convert(ConvOp::FConvert, a, h)?;
     let y = fb.convert(ConvOp::FConvert, b, h)?;
-    let r = match (op, contract) {
-        (AirBin::FAdd, _) => fb.binary_with(BinOp::FAdd, x, y, contract)?,
-        (AirBin::FSub, _) => fb.binary_with(BinOp::FSub, x, y, contract)?,
-        (AirBin::FMul, Contraction::Allowed) => fb.binary(BinOp::FMul, x, y)?,
-        (AirBin::FMul, Contraction::Forbidden) => {
-            let z = f16_splat(fb, lanes, 0x8000)?;
-            fb.glsl_with(GlslOp::Fma, &[x, y, z], Contraction::Forbidden)?
-        }
+    let r = match op {
+        AirBin::FAdd => fb.binary_with(BinOp::FAdd, x, y, Contraction::Forbidden)?,
+        AirBin::FSub => fb.binary_with(BinOp::FSub, x, y, Contraction::Forbidden)?,
+        AirBin::FMul => fb.binary_with(BinOp::FMul, x, y, Contraction::Forbidden)?,
         _ => return Err(BuildError::Type(TypeRule::ScalarWidth)),
     };
     fb.convert(ConvOp::FConvert, r, w)

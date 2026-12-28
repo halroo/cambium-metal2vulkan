@@ -683,7 +683,11 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
             floor::OPTIONAL_EXTENSIONS
                 .iter()
                 .copied()
-                .filter(|&name| lists(name)),
+                .filter(|&name| lists(name))
+                .filter(|&name| {
+                    name != ash::ext::vertex_attribute_divisor::NAME
+                        || !lists(ash::khr::vertex_attribute_divisor::NAME)
+                }),
         );
         // The attachment reads' extensions, where device creation took them.
         if device.core().feedback_loop {

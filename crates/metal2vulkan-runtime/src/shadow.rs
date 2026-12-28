@@ -1,6 +1,6 @@
 //! The copy form of attachment reads: what a draw that reads, through a texture, an attachment its
-//! own pass renders copies first into the image's shadow, on a device that reads attachments
-//! without the attachment feedback loop (`floor::Capabilities::feedback_loop`).
+//! own pass renders copies first into the image's shadow. A depth or stencil read uses this form
+//! even on a device that can read colour attachments through the feedback loop.
 //!
 //! An image a draw may read so has one shadow, an image of its format, extent, levels and layers
 //! whose home is shader-read-only, made at the first draw that reads it and freed with it. A

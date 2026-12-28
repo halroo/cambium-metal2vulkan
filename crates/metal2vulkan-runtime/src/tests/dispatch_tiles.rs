@@ -76,7 +76,7 @@ mod on_device {
     fn form(state: &ComputePipelineState) -> &'static str {
         match state.inner.compiled.form {
             Form::Square => "square",
-            Form::Tiled => "tiled",
+            Form::Tiled { .. } => "tiled",
             Form::Sized { .. } => "sized",
         }
     }

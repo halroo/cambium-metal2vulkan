@@ -28,8 +28,8 @@ use crate::spirv::ir::{ConvOp, GlslOp, Type};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Route {
     /// A `half` fused multiply-add by the device's `Fma` on 16-bit floats under the 16-bit float
-    /// controls: within Vulkan's precision rather than rounded once (`PrecisionNote::NativeFma`)
-    /// ([`half_route`]).
+    /// controls: within Vulkan's precision rather than rounded once (`PrecisionNote::NativeFma`).
+    #[allow(dead_code)]
     F16Native,
     /// The device's `GLSL.std.450 Fma` on the `float` lanes (a `half`'s held in `float`, its
     /// result rounded to `half`), within Vulkan's precision rather than rounded once
@@ -50,14 +50,11 @@ pub const F16_NATIVE: &str = "arith.fma.f16.native";
 /// See [`F16_NATIVE`].
 pub const NATIVE: &str = "arith.fma.native";
 
-/// The `half` route profile `p` offers: [`Route::F16Native`] where the profile computes under the
-/// 16-bit float controls (`narrow::half_controls`), else the device's `float` `Fma` rounded to
-/// `half` ([`Route::Native`]).
-pub fn half_route(p: &DeviceProfile) -> Route {
-    match narrow::half_controls(p) {
-        true => Route::F16Native,
-        false => Route::Native,
-    }
+/// The `half` route profile `p` offers: [`Route::Native`] on every profile — the device's `float`
+/// `Fma` (where the `half` product is exact) rounded to `half`, avoiding Mesa ANV's Intel Gen9
+/// SIMD32 16-bit `mad(32) ... HF { align16 }` compiler defect while keeping `PrecisionNote::NativeFma`.
+pub fn half_route(_p: &DeviceProfile) -> Route {
+    Route::Native
 }
 
 /// The routes a profile's fused multiply-adds take, by format ([`routes`]): a `float` one's is

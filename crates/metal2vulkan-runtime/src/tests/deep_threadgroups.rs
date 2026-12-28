@@ -239,6 +239,7 @@ entry:
                     size: threadgroup,
                     lengths: crate::encoder::Lengths::zeros(0),
                     tiles: false,
+                    xr: false,
                 };
                 let words = (whole.driver_words(&variant))
                     .unwrap_or_else(|error| panic!("{name}: {threadgroup:?}: {error}"));

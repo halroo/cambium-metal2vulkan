@@ -202,6 +202,19 @@ pub(crate) struct Reserved {
 }
 
 impl Reserved {
+    /// Read a completion word the GPU may have updated.
+    ///
+    /// # Safety
+    ///
+    /// The word at `at` was initialized, the owning command buffer has completed
+    /// with the writes visible to the host, and it still holds its ring chunks.
+    pub(crate) unsafe fn completed_word(&self, at: u64) -> u32 {
+        assert!(at <= self.len && self.len - at >= 4);
+        // SAFETY: the caller guarantees that the checked four-byte range is live,
+        // initialized and no longer being written.
+        u32::from_le(unsafe { self.host.at(at).as_ptr().cast::<u32>().read_unaligned() })
+    }
+
     /// Copies `bytes` into the reserved bytes from byte `at` of them.
     ///
     /// # Safety

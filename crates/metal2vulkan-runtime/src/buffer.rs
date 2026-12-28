@@ -7,7 +7,7 @@ use crate::counters::{Gauge, Part};
 use crate::device::{Core, Device};
 use crate::error::{Error, Refusal};
 use crate::hazard::HeapId;
-use crate::memory::{Block, BlockId, Mapping, Memory, MemoryClass};
+use crate::memory::{Block, BlockId, Mapping, Memory, MemoryClass, Own};
 use crate::over::{ManagedOvers, Span};
 use crate::submit::Held;
 use crate::texture::{HeapRange, SizeAndAlign};
@@ -793,10 +793,14 @@ pub(crate) trait BufferObject {
     /// the block the consumer placed it in (of a Managed buffer, the block of its bytes).
     fn span(&self) -> Span {
         let inner = self.object();
+        let (block, base) = match inner.block.memory.own {
+            Some(Own::SubRange { root, offset }) => (root, offset),
+            _ => (inner.block.memory.id, 0),
+        };
         Span {
-            block: inner.block.memory.id,
-            start: inner.offset,
-            end: inner.offset + inner.length,
+            block,
+            start: base + inner.offset,
+            end: base + inner.offset + inner.length,
         }
     }
 

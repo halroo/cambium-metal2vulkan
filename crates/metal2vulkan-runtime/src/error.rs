@@ -285,6 +285,12 @@ pub enum Refusal {
     /// buffer", "Completed handler provided after commit call" and "Scheduled handler provided
     /// after commit call").
     Committed,
+    /// A part already enqueued, of another queue, sealing an empty sequence, or appended to a
+    /// sequence interrupted by other work, abandoned or sealed.
+    ///
+    /// Basis: ours ([`CommandBuffer::commit_part`](crate::CommandBuffer::commit_part) is a runtime
+    /// API).
+    LogicalPart,
     /// A call a scheduled handler may not make
     /// ([`CommandBuffer::add_scheduled_handler`](crate::CommandBuffer::add_scheduled_handler)):
     /// [`CommandBuffer::commit`](crate::CommandBuffer::commit), the waits
@@ -368,6 +374,14 @@ pub enum Refusal {
     /// Basis: metal-documented (each call names commands of the buffer, and the offset of a range
     /// a buffer holds must be a multiple of 4 bytes).
     CommandRange,
+    /// A render encoder was asked to execute a buffer of compute commands.
+    ///
+    /// Basis: metal-documented (a render encoder executes render commands).
+    DispatchInRender,
+    /// A compute encoder was asked to execute a buffer of render commands.
+    ///
+    /// Basis: metal-documented (a compute encoder executes compute commands).
+    DrawInCompute,
     /// A draw of patches with a render pipeline state whose vertex function is not a
     /// post-tessellation one, or a draw of primitives with one whose vertex function is.
     ///
@@ -2014,17 +2028,11 @@ impl TextureBytesCause {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndirectCommandsKind {
-    /// Any indirect command buffer, on a device without `VK_EXT_device_generated_commands` and
+    /// A draw buffer with per-command bindings on a device without `VK_EXT_device_generated_commands` and
     /// `VK_KHR_maintenance5` with their features (`floor::INDIRECT_COMMANDS`): an Intel Iris Xe,
     /// the UHD 630 on Windows, and Mesa's Mac Vulkan driver among the venues.
     Extension,
-    /// Command types other than draws (`MTLIndirectCommandTypeDraw`,
-    /// `MTLIndirectCommandTypeDrawIndexed`, `MTLIndirectCommandTypeDrawPatches` and
-    /// `MTLIndirectCommandTypeDrawIndexedPatches`, one or several), or none: mesh draws
-    /// (`MTLIndirectCommandTypeDrawMeshThreadgroups`, `MTLIndirectCommandTypeDrawMeshThreads`),
-    /// which wait on commands that set their own pipeline state
-    /// ([`CommandPipelines`](Self::CommandPipelines)) and commands the CPU encodes, and then take a
-    /// command layout of their own; and dispatches, which take another command layout.
+    /// No command types, a mixture of draws and dispatches, mesh draws or unknown bits.
     CommandTypes {
         /// The descriptor's `commandTypes`, Metal's bits.
         types: IndirectCommandType,
@@ -2039,19 +2047,20 @@ pub enum IndirectCommandsKind {
     /// draws through an indirect execution set: a set of graphics pipelines is offered on none of
     /// the AMD cards, and its pipelines must share every state.
     CommandPipelines,
-    /// Commands that draw with the executing encoder's buffers (`inheritBuffers` true).
+    /// Patch draws with the executing encoder's buffers (`inheritBuffers` true).
     InheritedBuffers,
+    /// Dispatches that bind their own buffers (`inheritBuffers` false).
+    ComputeBindings,
     /// More than 31 vertex or fragment buffers a command binds (`maxVertexBufferBindCount` or
     /// `maxFragmentBufferBindCount`).
     BindCount,
-    /// A command count of 0, or past the device's most commands of one execution
-    /// (`maxIndirectSequenceCount`).
+    /// No commands, more generated draws than `maxIndirectSequenceCount`, or inherited records
+    /// larger than the device's maximum block.
     Capacity,
-    /// A compute pipeline state for indirect command buffers (`supportIndirectCommandBuffers`):
-    /// compute commands are not built.
+    /// An indirect compute state needs a function with no required group size and a command
+    /// module that supports the pipeline's maximum physical width.
     ComputeCommands,
-    /// An execution with a pipeline state made without `supportIndirectCommandBuffers`, whose
-    /// vertex function does not skip the commands outside the range.
+    /// An execution with a pipeline state made without `supportIndirectCommandBuffers`.
     UnflaggedState,
     /// An execution whose pipeline state's buffer slots need more tokens than the device takes in
     /// one command (`maxIndirectCommandsTokenCount`): one per buffer slot of the command its
@@ -2302,8 +2311,8 @@ pub enum DrawKind {
     /// A draw that binds a texture whose image the pass renders, where neither the attachment
     /// feedback loop nor a copy into the image's shadow reads it, `cause` naming why: from a mesh
     /// draw's object or mesh function at the rendered level and layer, written, of a depth or
-    /// stencil attachment, of an image the device takes neither the feedback usage nor a shadow
-    /// for, of an image two attachments of the pass render, through a shadow that cannot hold what
+    /// stencil aspect the draw may write, of an image that takes neither feedback nor a shadow
+    /// copy, of an image two attachments of the pass render, through a shadow that cannot hold what
     /// it reads, and of a plane the pass renders in its stand-in or stores as it ends, among the
     /// rest [`AttachmentReadCause`] lists. A slot a function only queries (its width, height,
     /// depth, array length, level count or sample count) reads no texel and is never refused so.
@@ -2387,8 +2396,8 @@ pub enum AttachmentReadCause {
     /// image of floats: the pass's end stores that image into the planes. Metal's counterpart is a
     /// texture of the two-plane format that the pass renders.
     StoredPlane,
-    /// A depth or stencil attachment's image: a draw reads only a colour attachment through a
-    /// texture. Metal's counterpart is a depth or stencil render target bound as a texture.
+    /// A depth or stencil attachment without a sampled shadow, or whose sampled aspect the
+    /// draw may write. Metal's counterpart is a depth or stencil render target bound as a texture.
     DepthStencil,
     /// A colour attachment's image that takes neither the attachment feedback usage nor a shadow:
     /// the device's image format query does not make the image with the feedback usage or the
@@ -3414,6 +3423,7 @@ impl fmt::Display for Refusal {
                  {buffer_length} bytes"
             ),
             Refusal::Committed => f.write_str("the command buffer is already committed"),
+            Refusal::LogicalPart => f.write_str("the command buffer cannot join these logical parts"),
             Refusal::InScheduledHandler => f.write_str(
                 "a scheduled handler runs on the submit thread, and this call may wait for it",
             ),
@@ -3426,6 +3436,8 @@ impl fmt::Display for Refusal {
             }
             Refusal::EncoderOpen => f.write_str("an encoder of the command buffer is open"),
             Refusal::NoPipeline => f.write_str("no pipeline state is set"),
+            Refusal::DrawInCompute => f.write_str("a compute encoder cannot execute draw commands"),
+            Refusal::DispatchInRender => f.write_str("a render encoder cannot execute compute commands"),
             Refusal::CommandRange => f.write_str(
                 "the range lies past the indirect command buffer's commands, or the range \
                  buffer's offset is not a multiple of 4 or leaves the buffer",

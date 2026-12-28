@@ -406,15 +406,82 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
 !6 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
 "#;
 
-/// An implicit sample through a runtime sampler slot is one sample instruction and no branch on
-/// every committed profile: the bound state's pixel coordinates reach the device's normalized
-/// sampler as the coordinate times a factor the slot's word chooses in ALU (the size's reciprocal,
-/// or 1), with no second sample (`PrecisionNote::PixelSamplerScaling`), and an extended-range
-/// texture's codes are
-/// decoded in ALU and selected by the slot's word (`lower::texture::extended_unorm`), with no
-/// selection or phi. A form that sampled a second time where the word reads pixel coordinates and
-/// one that branched on the word at each site together took one fragment shader of several hundred
-/// such sites from 161,140 words to 315,131.
+/// The level-zero width feeds the sample's level. A runtime sampler may still
+/// query the image independently to normalize pixel coordinates.
+#[test]
+fn only_an_opted_in_size_query_pushes_the_sampled_view_extent() {
+    use crate::pipeline::testing::compile_with;
+    use crate::pipeline::{LoweringInputs, PushField, PushLoc};
+    let text = sample_kernel(
+        "%s", "zeroinitializer", true, "%level",
+        "%w = call i32 @air.get_width_texture_2d(ptr addrspace(1) %t, i32 0)\n  %level = uitofp i32 %w to float",
+        "declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)", "",
+    );
+    let Some(bc) = assemble("view_extent", &text) else {
+        return;
+    };
+    let p = m3();
+    let original = ok(&bc, "k", &p);
+    let extent = |a: &FunctionArtifact| {
+        a.interface.push.fields.iter().find_map(|f| {
+            if let PushField::TextureExtent(slot) = f.field {
+                assert!(matches!(f.loc, PushLoc::Push { .. }));
+                Some((slot.index, f.size))
+            } else {
+                None
+            }
+        })
+    };
+    assert_eq!(extent(&original), None);
+    let mut inputs = LoweringInputs::new();
+    inputs.texture_extents = true;
+    let pushed = compile_with(&bc, "k", &p, &inputs).expect("compile extent");
+    link_and_validate(&pushed, &p).expect("link extent");
+    assert_eq!(extent(&pushed), Some((0, 8)));
+    const SIZE_LOD: u16 = 103;
+    // The unspecialized module retains the image query for XR bindings.
+    assert_eq!(count(&original, SIZE_LOD), count(&pushed, SIZE_LOD));
+    assert!(pushed
+        .interface
+        .spec
+        .iter()
+        .any(|c| c.key == crate::pipeline::SpecKey::NoExtendedRangeSlots && c.default == 0));
+    let Some(plain) = fixture() else { return };
+    let sample = compile_with(&plain, "sample_base", &p, &inputs).expect("sample only");
+    assert_eq!(extent(&sample), None);
+}
+
+/// Only direct kernel colour slots may suppress the decode. A consumer that leaves
+/// specialization at its default still gets the format test for every binding.
+#[test]
+fn only_kernel_colour_slots_offer_an_opt_in_to_skip_xr() {
+    let Some(bc) = fixture() else {
+        return;
+    };
+    let p = m3();
+    for (entry, expected) in [
+        ("sample_level", Some(0)),
+        ("sample_fragment", None),
+        ("gather_int", None),
+    ] {
+        let a = ok(&bc, entry, &p);
+        let default = a
+            .interface
+            .spec
+            .iter()
+            .find(|c| c.key == crate::pipeline::SpecKey::NoExtendedRangeSlots)
+            .map(|c| c.default);
+        assert_eq!(default, expected, "{entry}");
+    }
+}
+
+/// An implicit sample through a runtime sampler slot is one sample instruction and no per-site
+/// branch on every committed profile: the bound state's pixel-coordinate factor is computed once
+/// per `(texture, sampler)` pair in a single entry-level `if pixel` guard (`1` `OpSelectionMerge`
+/// and `1` `OpPhi` for the pair, skipping `OpImageQuerySizeLod` and `OpFDiv` when normalized) and
+/// multiplied at each sample site, with no second sample (`PrecisionNote::PixelSamplerScaling`),
+/// and an extended-range texture's codes are decoded in ALU and selected by the slot's word
+/// (`lower::texture::extended_unorm`), with no per-site selection or phi.
 #[test]
 fn a_runtime_samplers_implicit_sample_is_one_sample() {
     let Some(bc) = assemble("slot_sample_fragment", SLOT_SAMPLE_FRAGMENT) else {
@@ -425,8 +492,8 @@ fn a_runtime_samplers_implicit_sample_is_one_sample() {
         assert_eq!(count(&a, OP_IMAGE_SAMPLE_IMPLICIT_LOD), 1, "{stem}");
         assert_eq!(count(&a, OP_IMAGE_SAMPLE_EXPLICIT_LOD), 0, "{stem}");
         assert_eq!(count(&a, OP_IMAGE_GATHER), 0, "{stem}");
-        assert_eq!(count(&a, OP_SELECTION_MERGE), 0, "{stem}");
-        assert_eq!(count(&a, OP_PHI), 0, "{stem}");
+        assert_eq!(count(&a, OP_SELECTION_MERGE), 1, "{stem}");
+        assert_eq!(count(&a, OP_PHI), 1, "{stem}");
         assert_eq!(
             uncontracted_differences(&a.module.words),
             (1, 1),

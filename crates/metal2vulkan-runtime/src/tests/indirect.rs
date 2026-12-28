@@ -94,6 +94,7 @@ use metal2vulkan::pipeline::IndirectDrawLayout;
 /// A content of `fields`, reading nothing else.
 fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
     Draws {
+        draw_word: None,
         buffers: Vec::new(),
         textures: Vec::new(),
         queried: Vec::new(),
@@ -344,17 +345,13 @@ mod on_device {
     }
 
     /// A buffer of command types the runtime does not build is refused naming the descriptor's
-    /// types, so that a log line of the refusal says which: dispatches, and a mesh draw beside a
-    /// plain draw.
+    /// types, including mixtures of draw and dispatch commands.
     #[test]
     fn every_device_names_the_command_types_it_refuses() {
         each_device(Label::IcbRefusedTypes, |name, _, device| {
-            if device.core().indirect.is_none() {
-                println!("{name}: no VK_EXT_device_generated_commands");
-                return;
-            }
             for types in [
-                IndirectCommandType::CONCURRENT_DISPATCH,
+                IndirectCommandType::default(),
+                IndirectCommandType::DRAW | IndirectCommandType::CONCURRENT_DISPATCH,
                 IndirectCommandType::DRAW | IndirectCommandType::DRAW_MESH_THREADS,
             ] {
                 let mut d = descriptor(1, 0);
@@ -366,6 +363,45 @@ mod on_device {
                     other => panic!("{name}: {types:?}: {other:?}"),
                 }
             }
+            let threads = IndirectCommandType::CONCURRENT_DISPATCH_THREADS;
+            let groups = IndirectCommandType::CONCURRENT_DISPATCH;
+            let mut d = IndirectCommandBufferDescriptor::new();
+            d.command_types = threads;
+            let why = |desc: &IndirectCommandBufferDescriptor, count| match device
+                .new_indirect_command_buffer(desc, count)
+                .err()
+            {
+                Some(Error::Unsupported(Gap::IndirectCommandBuffers { kind })) => kind,
+                other => panic!("{name}: {desc:?}: {other:?}"),
+            };
+            assert_eq!(why(&d, 1), IndirectCommandsKind::CommandPipelines);
+            d.inherit_pipeline_state = true;
+            assert_eq!(why(&d, 1), IndirectCommandsKind::ComputeBindings);
+            d.inherit_buffers = true;
+            assert_eq!(why(&d, 0), IndirectCommandsKind::Capacity);
+            ok(name, device.new_indirect_command_buffer(&d, 1));
+            d.command_types = groups | threads;
+            let commands = ok(name, device.new_indirect_command_buffer(&d, 1));
+            let mut buffers = Buffers::new(&device);
+            let ranges = buffers.of(&device, &words(&[0, 1]));
+            let color = target(
+                &device,
+                PixelFormat::RGBA32Uint,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(1).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut e = ok(name, cb.render_command_encoder(&pass(&color, None)));
+            assert!(matches!(
+                e.execute_commands_in_buffer(&commands, 0..1),
+                Err(Error::Refused(Refusal::DispatchInRender))
+            ));
+            assert!(matches!(
+                e.execute_commands_in_buffer_with_range(&commands, &ranges, 0),
+                Err(Error::Refused(Refusal::DispatchInRender))
+            ));
+            e.end_encoding();
+            run(name, &cb);
             println!("{name}: a refusal of command types names them");
         });
     }
@@ -594,6 +630,276 @@ mod on_device {
                 }
             })
             .collect()
+    }
+
+    /// Inherited indexed commands, with no generated-command extension required.
+    /// Every draw reads the same buffer bindings but its own index list and bases.
+    #[test]
+    fn every_device_draws_inherited_triangles() {
+        let path = engine_dir().join("icb_merged_indexed.ll");
+        let Some(indexed) = library(&path) else {
+            return;
+        };
+        // An inherited command sets no vertex or fragment buffer.
+        let source = std::fs::read_to_string(path).expect("assembled fixture");
+        let source = source
+            .lines()
+            .filter(|line| !line.contains("call void @air.set_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bc =
+            metal2vulkan_devtools::llvm_assemble_text(&(source + "\n")).expect("inherited AIR");
+        let producer = Library::from_air(&bc).expect("inherited producer");
+        let Some(extras) = library(&engine_dir().join("icb_indexed_extras.ll")) else {
+            return;
+        };
+        let plain =
+            std::fs::read_to_string(engine_dir().join("icb_merged_draws.ll")).expect("plain draws");
+        let plain = plain
+            .lines()
+            .filter(|line| !line.contains("call void @air.set_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let plain = Library::from_air(
+            &metal2vulkan_devtools::llvm_assemble_text(&(plain + "\n")).expect("plain AIR"),
+        )
+        .expect("plain library");
+        each_device(Label::IcbInheritedTriangles, |name, _, device| {
+            let state = flagged(
+                name,
+                &device,
+                &indexed,
+                ("icb_indexed_vertex", "icb_indexed_fragment"),
+            );
+            let mut d = descriptor(0, 0);
+            d.inherit_buffers = true;
+            d.command_types = IndirectCommandType::DRAW | IndirectCommandType::DRAW_INDEXED;
+            for (entry, ty, unit) in [
+                ("icb_indexed_16", IndexType::UInt16, 2),
+                ("icb_indexed_32", IndexType::UInt32, 4),
+            ] {
+                let commands = ok(name, device.new_indirect_command_buffer(&d, N));
+                let indexed_kernel = kernel(name, &device, &producer, entry);
+                let mut buffers = Buffers::new(&device);
+                let mut s = Scene::new(&device, &mut buffers, &commands);
+                if unit == 4 {
+                    s.indices = buffers.of(&device, &words(&[0, 1, 2, 2, 1, 3].repeat(2)));
+                }
+                encode(name, &device, &indexed_kernel, &commands, (&s, &s.xy, 0), N);
+                let bind = |e: &mut RenderCommandEncoder| {
+                    ok(name, e.set_vertex_buffer(Some(&s.marks), 0, 0));
+                    ok(name, e.set_vertex_buffer(Some(&s.frame), 0, 1));
+                    ok(name, e.set_vertex_buffer(Some(&s.xy), 0, 2));
+                    ok(name, e.set_fragment_buffer(Some(&s.tints), 0, 0));
+                };
+                let direct = |e: &mut RenderCommandEncoder, i: u32| {
+                    let index = IndexBuffer {
+                        buffer: &s.indices,
+                        offset: unit * u64::from(first(i)),
+                        index_type: ty,
+                    };
+                    ok(
+                        name,
+                        e.draw_indexed_primitives(
+                            PrimitiveType::Triangle,
+                            6,
+                            index,
+                            1,
+                            4 * i as i32,
+                            i,
+                        ),
+                    );
+                };
+                let reference = |list: &[u32]| {
+                    drawn(name, &device, &state, |e| {
+                        bind(e);
+                        for &i in list {
+                            direct(e, i);
+                        }
+                    })
+                };
+                let execute = |range| {
+                    drawn(name, &device, &state, |e| {
+                        bind(e);
+                        ok(name, e.execute_commands_in_buffer(&commands, range));
+                    })
+                };
+                let compare = |what: &str, actual: Vec<u8>, expected: Vec<u8>| {
+                    let bad = actual.iter().zip(&expected).position(|(a, b)| a != b);
+                    assert_eq!(
+                        bad,
+                        None,
+                        "{name}: {entry} {what} first mismatch, marks {:?} vs {:?}",
+                        marks(name, &actual),
+                        marks(name, &expected)
+                    );
+                };
+                let all = reference(&[0, 1, 2, 3]);
+                assert!(
+                    marks(name, &all).iter().all(|&m| m == MARK),
+                    "{name}: reference"
+                );
+                compare("all", execute(0..N), all.clone());
+                compare("middle", execute(1..3), reference(&[1, 2]));
+                let range = buffers.of(&device, &words(&[9, 2, u32::MAX]));
+                let selected = drawn(name, &device, &state, |e| {
+                    bind(e);
+                    ok(
+                        name,
+                        e.execute_commands_in_buffer_with_range(&commands, &range, 4),
+                    );
+                });
+                compare("selected", selected, reference(&[2, 3]));
+                let queue = device.new_command_queue(1).expect("queue");
+                let cb = queue.command_buffer().expect("commands");
+                let mut blit = ok(name, cb.blit_command_encoder());
+                ok(name, blit.reset_commands_in_buffer(&commands, 1..3));
+                blit.end_encoding();
+                run(name, &cb);
+                compare("reset", execute(0..N), reference(&[0, 3]));
+                let mixed = drawn(name, &device, &state, |e| {
+                    bind(e);
+                    ok(name, e.execute_commands_in_buffer(&commands, 0..N));
+                    direct(e, 1);
+                    direct(e, 2);
+                });
+                compare("direct after execution", mixed, all);
+                // Replace the first indexed record with a plain draw. The last indexed
+                // command must retain its index token, and the two resets must remain empty.
+                let plain_kernel = kernel(name, &device, &plain, "icb_merged_triangles");
+                let args = buffers.of(&device, &words(&[4, 3, 1, 5]));
+                dispatch(
+                    name,
+                    &device,
+                    &plain_kernel,
+                    &commands,
+                    &[&s.arguments, &args, &s.marks, &s.frame, &s.xy],
+                    1,
+                );
+                let want = drawn(name, &device, &state, |e| {
+                    bind(e);
+                    ok(name, e.draw_primitives(PrimitiveType::Triangle, 4, 3, 1, 5));
+                    direct(e, 3);
+                });
+                compare("plain and indexed", execute(0..N), want);
+                let first = buffers.of(&device, &words(&[3]));
+                let reset = kernel(name, &device, &extras, "icb_extras_reset");
+                dispatch(name, &device, &reset, &commands, &[&s.arguments, &first], 1);
+                let want = drawn(name, &device, &state, |e| {
+                    bind(e);
+                    ok(name, e.draw_primitives(PrimitiveType::Triangle, 4, 3, 1, 5));
+                });
+                compare("GPU reset", execute(0..N), want);
+                println!("{name}: {entry} full, middle, GPU range, both resets, mixed draws and direct follow-up match every texel");
+            }
+        });
+    }
+
+    /// A full-sized stream. The vertex function gets its positions through a
+    /// per-vertex attribute, its object through instance_id. The last four commands
+    /// cover all four bands and completely replace all earlier fragments.
+    #[test]
+    fn every_device_pulls_inherited_indexed_attributes() {
+        const COUNT: u32 = 8192;
+        let path = engine_dir().join("icb_merged_indexed.ll");
+        if library(&path).is_none() {
+            return;
+        }
+        let source = std::fs::read_to_string(path).expect("assembled fixture");
+        let mut lines = Vec::new();
+        for line in source.lines() {
+            if line.contains("call void @air.set_") {
+                continue;
+            }
+            if line.contains("@icb_indexed_vertex(") {
+                let (before, _) = line
+                    .rsplit_once(", ptr addrspace(1)")
+                    .expect("position buffer");
+                lines.push(format!(
+                    "{before}, <2 x float> %4) local_unnamed_addr #1 {{"
+                ));
+            } else if line.starts_with("  %7 = getelementptr inbounds <2 x float>") {
+                lines.push("  %7 = trunc i64 %6 to i32".to_owned());
+            } else if line.starts_with("  %8 = load <2 x float>") {
+                lines.push("  %8 = fadd <2 x float> %4, zeroinitializer".to_owned());
+            } else if line.starts_with("!35 = ") {
+                lines.push(r#"!35 = !{i32 4, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float2", !"air.arg_name", !"xy"}"#.to_owned());
+            } else {
+                lines.push(line.to_owned());
+            }
+        }
+        let bc = metal2vulkan_devtools::llvm_assemble_text(&(lines.join("\n") + "\n"))
+            .expect("vertex input AIR");
+        let lib = Library::from_air(&bc).expect("attribute library");
+        each_device(Label::IcbInheritedAttributes, |name, _, device| {
+            let mut desc = RenderPipelineDescriptor::new(function(&lib, "icb_indexed_vertex"));
+            desc.fragment = Some(function(&lib, "icb_indexed_fragment"));
+            desc.color_attachments[0] =
+                Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint));
+            desc.support_indirect_command_buffers = true;
+            let mut v = VertexDescriptor::new();
+            v.attributes.insert(
+                0,
+                VertexAttributeDescriptor::new(VertexFormat::Float2, 0, 2),
+            );
+            v.layouts
+                .insert(2, VertexBufferLayoutDescriptor::new(Some(8)));
+            desc.vertex_descriptor = Some(v);
+            let state = state(name, &device, &desc);
+            let mut d = descriptor(0, 0);
+            d.inherit_buffers = true;
+            let commands = ok(name, device.new_indirect_command_buffer(&d, COUNT));
+            let mut buffers = Buffers::sized(&device, 64 * u64::from(COUNT) + 4096);
+            let s = Scene::of(&device, &mut buffers, &commands, COUNT);
+            let kernel = kernel(name, &device, &lib, "icb_indexed_16");
+            encode(name, &device, &kernel, &commands, (&s, &s.xy, 0), COUNT);
+            let draw = |execute| {
+                drawn(name, &device, &state, |e| {
+                    ok(name, e.set_vertex_buffer(Some(&s.marks), 0, 0));
+                    ok(name, e.set_vertex_buffer(Some(&s.frame), 0, 1));
+                    ok(name, e.set_vertex_buffer(Some(&s.xy), 0, 2));
+                    ok(name, e.set_fragment_buffer(Some(&s.tints), 0, 0));
+                    if execute {
+                        ok(name, e.execute_commands_in_buffer(&commands, 0..COUNT));
+                    } else {
+                        for i in COUNT - N..COUNT {
+                            let index = IndexBuffer {
+                                buffer: &s.indices,
+                                offset: 2 * u64::from(first(i)),
+                                index_type: IndexType::UInt16,
+                            };
+                            ok(
+                                name,
+                                e.draw_indexed_primitives(
+                                    PrimitiveType::Triangle,
+                                    6,
+                                    index,
+                                    1,
+                                    4 * i as i32,
+                                    i,
+                                ),
+                            );
+                        }
+                    }
+                })
+            };
+            let expected = draw(false);
+            assert!(
+                marks(name, &expected).iter().all(|&v| v == MARK),
+                "{name}: reference"
+            );
+            let actual = draw(true);
+            for (i, (got, want)) in actual
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(expected.as_chunks::<16>().0)
+                .enumerate()
+            {
+                assert_eq!(got, want, "{name}: texel {i}");
+            }
+            println!("{name}: {COUNT} inherited indexed commands, pulled positions and instance IDs match every reference texel, draw limit {}",device.core().limits.indirect_draws);
+        });
     }
 
     #[test]
@@ -1489,7 +1795,7 @@ mod on_device {
             };
             let mut part = 0;
             drawn(name, &device, &state, |e| {
-                part = ok(name, e.execution_part(&sized));
+                part = ok(name, e.execution_part(ok(name, sized.for_render())));
             });
             drop(sized);
             let many = (3 * part + 8).min(most.min(1 << 16));
@@ -2267,6 +2573,306 @@ mod on_device {
         // SAFETY: the buffer holds `len` bytes, which the finished work wrote and whose writes
         // reach the host.
         unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<u8>(), len) }.to_vec()
+    }
+
+    /// The producer runs on the device, then the same submission consumes the counts
+    /// through ordinary indirect dispatches with the fixture's known local size. No
+    /// readback between them. This tests the record ABI and ordering, independent of
+    /// support for Metal execution of a command buffer with variable local sizes.
+    #[test]
+    fn every_device_consumes_gpu_encoded_threadgroup_counts() {
+        use metal2vulkan::pipeline::IndirectDispatchLayout as Layout;
+        let Some(lib) = library(&engine_dir().join("icb_inherited_dispatches.ll")) else {
+            return;
+        };
+        each_device(Label::IcbDispatchCounts, |name, _, device| {
+            let encode = kernel(name, &device, &lib, "cid_encode");
+            let count = kernel(name, &device, &lib, "cid_count");
+            let mut buffers = Buffers::new(&device);
+            let mut data = Layout::header(8).to_vec();
+            // A valid old command at each index. If reset fails it contributes to the sum.
+            for _ in 0..10 {
+                data.extend(words(&[1, 1, 1, 64, 1, 1, 0, 0]));
+            }
+            let records = buffers.of(&device, &data);
+            let args = buffers.of(&device, &records.gpu_address().to_le_bytes());
+            let input = buffers.of(&device, &words(&(0..256).collect::<Vec<_>>()));
+            let sums = buffers.of(&device, &words(&[0; 257]));
+            let mul = buffers.of(&device, &words(&[3]));
+            let bias = buffers.of(&device, &words(&[7]));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut e = ok(name, cb.compute_command_encoder(DispatchType::Serial));
+            ok(name, e.set_compute_pipeline_state(&encode));
+            ok(name, e.set_buffer(Some(&args), 0, 0));
+            ok(
+                name,
+                e.use_resource(Resource::Buffer(&records), ResourceUsage::WRITE),
+            );
+            ok(name, e.dispatch_threadgroups([1, 1, 1], [10, 1, 1]));
+            e.end_encoding();
+            let mut e = ok(name, cb.compute_command_encoder(DispatchType::Serial));
+            ok(name, e.set_compute_pipeline_state(&count));
+            for (i, b) in [&input, &sums, &mul, &bias].into_iter().enumerate() {
+                ok(name, e.set_buffer(Some(b), 0, i as u32));
+            }
+            let mut expected = [0u32; 257];
+            for i in 0..8 {
+                ok(
+                    name,
+                    e.dispatch_threadgroups_with_indirect_buffer(
+                        &records,
+                        Layout::command(i),
+                        [64, 1, 1],
+                    ),
+                );
+                let groups = if i == 4 { 0 } else { i % 4 + 1 };
+                let at = Layout::command(i) as usize;
+                if groups == 0 {
+                    data[at..at + 32].fill(0);
+                } else {
+                    data[at..at + 4].copy_from_slice(&groups.to_le_bytes());
+                }
+                for gid in 0..64 * groups {
+                    expected[0] += gid * 3 + 7;
+                    expected[1 + gid as usize] += 1;
+                }
+            }
+            e.end_encoding();
+            run(name, &cb);
+            assert_eq!(bytes(&records, data.len()), data, "{name}: records");
+            assert_eq!(bytes(&sums, 257 * 4), words(&expected), "{name}: counts");
+        });
+    }
+
+    /// The consumer runs every encoded grid on one pipeline, including a different local
+    /// width per record and a partial final group. Neither encoder reads the ICB on the host.
+    #[test]
+    fn every_device_executes_gpu_dispatch_records() {
+        let path = engine_dir().join("icb_inherited_dispatches.ll");
+        let Some(lib) = library(&path) else {
+            return;
+        };
+        let source = std::fs::read_to_string(path).expect("assembled fixture");
+        let changed = |text: &str| {
+            let bc = metal2vulkan_devtools::llvm_assemble_text(text).expect("changed AIR");
+            Library::from_air(&bc).expect("changed library")
+        };
+        let varying = changed(&source.replace(
+            "  %11 = insertelement",
+            "  %width = mul i32 %10, 13\n  %local = insertelement <3 x i32> <i32 poison, i32 1, i32 1>, i32 %width, i64 0\n  %11 = insertelement",
+        ).replace("<i32 64, i32 1, i32 1>", "%local"));
+        let exact = changed(
+            &source
+                .replace(
+                    "concurrent_dispatch_threadgroups_compute_command",
+                    "concurrent_dispatch_threads_compute_command",
+                )
+                .replace("<i32 64, i32 1, i32 1>", "<i32 3, i32 1, i32 1>"),
+        );
+        let invalid =
+            changed(&source.replace("<i32 64, i32 1, i32 1>", "<i32 1025, i32 1, i32 1>"));
+        // As in a parallel reduction, only the leader contributes each SIMD group's sum.
+        // The separate per-thread counts must still cover every active lane.
+        let reduced = changed(&source
+            .replace("i32 noundef %4) local_unnamed_addr #1 {", "i32 noundef %4, i32 noundef %lane) local_unnamed_addr #1 {")
+            .replace("!17 = !{!18, !19, !21, !22, !23}", "!17 = !{!18, !19, !21, !22, !23, !99}\n!99 = !{i32 5, !\"air.thread_index_in_simdgroup\", !\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"lane\"}")
+            .replace("  %13 = getelementptr", "  %total = call i32 @air.simd_sum.u.i32(i32 %12)\n  %leader = icmp eq i32 %lane, 0\n  %contribution = select i1 %leader, i32 %total, i32 0\n  %13 = getelementptr")
+            .replace(" %13, i32 %12,", " %13, i32 %contribution,")
+            .replace("define void @cid_count", "declare i32 @air.simd_sum.u.i32(i32)\ndefine void @cid_count"));
+        each_device(Label::IcbDispatchExecution, |name, _, device| {
+            let mut d = IndirectCommandBufferDescriptor::new();
+            d.command_types = IndirectCommandType::CONCURRENT_DISPATCH
+                | IndirectCommandType::CONCURRENT_DISPATCH_THREADS;
+            d.inherit_pipeline_state = true;
+            d.inherit_buffers = true;
+            let commands = ok(name, device.new_indirect_command_buffer(&d, 8));
+            let mut desc = ComputePipelineDescriptor::new(function(&lib, "cid_count"));
+            desc.support_indirect_command_buffers = true;
+            let state = ok(
+                name,
+                device.new_compute_pipeline_state(&desc, crate::tests::no_constexpr_samplers),
+            );
+            assert!(state.support_indirect_command_buffers());
+            let mut desc = ComputePipelineDescriptor::new(function(&reduced, "cid_count"));
+            desc.support_indirect_command_buffers = true;
+            let reduction = ok(
+                name,
+                device.new_compute_pipeline_state(&desc, crate::tests::no_constexpr_samplers),
+            );
+            let mut buffers = Buffers::new(&device);
+            let args = buffers.of(&device, &commands.gpu_resource_id().to_le_bytes());
+            let input = buffers.of(&device, &words(&(0..256).collect::<Vec<_>>()));
+            let mul = buffers.of(&device, &words(&[3]));
+            let bias = buffers.of(&device, &words(&[7]));
+            let range = buffers.of(&device, &words(&[0xa5, 5, u32::MAX]));
+            let queue = device.new_command_queue(4).expect("queue");
+            for (kind, producer, consumer) in [
+                ("fixed", &lib, &state),
+                ("varying", &varying, &state),
+                ("exact", &exact, &state),
+                ("simd-fixed", &lib, &reduction),
+                ("simd-varying", &varying, &reduction),
+                ("invalid", &invalid, &state),
+            ] {
+                let encode = kernel(name, &device, producer, "cid_encode");
+                let sums = buffers.of(&device, &words(&[0; 257]));
+                let cb = queue.command_buffer().expect("command buffer");
+                let mut e = ok(name, cb.compute_command_encoder(DispatchType::Serial));
+                ok(name, e.set_compute_pipeline_state(&encode));
+                ok(name, e.set_buffer(Some(&args), 0, 0));
+                ok(
+                    name,
+                    e.use_resource(
+                        Resource::IndirectCommandBuffer(&commands),
+                        ResourceUsage::WRITE,
+                    ),
+                );
+                ok(name, e.dispatch_threadgroups([1, 1, 1], [8, 1, 1]));
+                e.end_encoding();
+                let mut e = ok(name, cb.compute_command_encoder(DispatchType::Serial));
+                ok(name, e.set_compute_pipeline_state(&encode));
+                assert!(matches!(
+                    e.execute_commands_in_buffer(&commands, 0..1),
+                    Err(Error::Unsupported(Gap::IndirectCommandBuffers {
+                        kind: IndirectCommandsKind::UnflaggedState
+                    }))
+                ));
+                ok(name, e.set_compute_pipeline_state(consumer));
+                for (i, b) in [&input, &sums, &mul, &bias].into_iter().enumerate() {
+                    ok(name, e.set_buffer(Some(b), 0, i as u32));
+                }
+                ok(
+                    name,
+                    e.use_resource(
+                        Resource::IndirectCommandBuffer(&commands),
+                        ResourceUsage::READ,
+                    ),
+                );
+                ok(name, e.execute_commands_in_buffer(&commands, 1..5));
+                ok(
+                    name,
+                    e.execute_commands_in_buffer_with_range(&commands, &range, 4),
+                );
+                e.end_encoding();
+                if kind == "invalid" {
+                    cb.commit().expect("a commit");
+                    crate::tests::command::on_device::finished(name, &cb);
+                    assert_eq!(cb.error(), Some(crate::CommandBufferError::InvalidResource));
+                    assert_eq!(bytes(&sums, 257 * 4), words(&[0; 257]));
+                    println!("{name}: invalid compute ICB reported InvalidResource with no writes");
+                    continue;
+                }
+                run(name, &cb);
+                let mut expected = [0u32; 257];
+                for i in [1, 2, 3, 5, 6, 7] {
+                    let n = i % 4 + 1;
+                    let total = match kind {
+                        "fixed" | "simd-fixed" => 64 * n,
+                        "varying" | "simd-varying" => 13 * n * n,
+                        _ => n,
+                    };
+                    for gid in 0..total {
+                        expected[0] += gid * 3 + 7;
+                        expected[1 + gid as usize] += 1;
+                    }
+                }
+                let values = bytes(&sums, 257 * 4);
+                for (i, (got, expected)) in
+                    values.as_chunks::<4>().0.iter().zip(expected).enumerate()
+                {
+                    assert_eq!(
+                        u32::from_le_bytes(*got),
+                        expected,
+                        "{name}: variant {kind} word {i}"
+                    );
+                }
+                println!(
+                    "{name}: compute ICB variant {kind} sum {} and all 256 counts match",
+                    expected[0]
+                );
+            }
+        });
+    }
+
+    /// A private compute ICB, encoded on the GPU, reset over just its middle, and released
+    /// before submission. The last two records have only their initial reset.
+    #[test]
+    fn every_device_stores_and_resets_inherited_dispatches() {
+        use crate::buffer::BufferObject;
+        use metal2vulkan::pipeline::IndirectDispatchLayout as Layout;
+        let Some(lib) = library(&engine_dir().join("icb_inherited_dispatches.ll")) else {
+            return;
+        };
+        each_device(Label::IcbDispatchStorage, |name, _, device| {
+            let mut d = IndirectCommandBufferDescriptor::new();
+            d.command_types = IndirectCommandType::CONCURRENT_DISPATCH;
+            d.inherit_pipeline_state = true;
+            d.inherit_buffers = true;
+            let counters = device.counters();
+            let before = counters.gauges().indirect_command_buffers;
+            let commands = ok(name, device.new_indirect_command_buffer(&d, 10));
+            assert_eq!(commands.size(), 10);
+            assert_eq!(counters.gauges().indirect_command_buffers, before + 1);
+            let encode = kernel(name, &device, &lib, "cid_encode");
+            let mut buffers = Buffers::new(&device);
+            let args = buffers.of(&device, &commands.gpu_resource_id().to_le_bytes());
+            let size = Layout::command(commands.size());
+            let out = buffers.of(&device, &vec![0xa5; size as usize]);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut e = ok(name, cb.compute_command_encoder(DispatchType::Serial));
+            ok(name, e.set_compute_pipeline_state(&encode));
+            ok(name, e.set_buffer(Some(&args), 0, 0));
+            ok(
+                name,
+                e.use_resource(
+                    Resource::IndirectCommandBuffer(&commands),
+                    ResourceUsage::WRITE,
+                ),
+            );
+            ok(name, e.dispatch_threadgroups([1, 1, 1], [8, 1, 1]));
+            e.end_encoding();
+            let mut blit = ok(name, cb.blit_command_encoder());
+            ok(name, blit.reset_commands_in_buffer(&commands, 2..4));
+            ok(name, blit.reset_commands_in_buffer(&commands, 10..10));
+            assert!(matches!(
+                blit.reset_commands_in_buffer(&commands, 9..11),
+                Err(Error::Refused(Refusal::CommandRange))
+            ));
+            blit.end_encoding();
+            let (from, src_offset) = commands.records().memory.range(0);
+            let (to, dst_offset) = out.device_range();
+            ok(
+                name,
+                cb.record_for_test(&[&out], |raw, command| {
+                    let region = vk::BufferCopy {
+                        src_offset,
+                        dst_offset,
+                        size,
+                    };
+                    // SAFETY: the reset keeps the source block and orders the copy after its writes.
+                    // The test command keeps the destination, which holds exactly the bytes copied.
+                    unsafe { raw.cmd_copy_buffer(command, from, to, &[region]) };
+                }),
+            );
+            drop(commands);
+            assert_eq!(counters.gauges().indirect_command_buffers, before);
+            run(name, &cb);
+            let mut expected = Layout::header(10).to_vec();
+            for i in 0..10 {
+                if matches!(i, 0 | 1 | 5..=7) {
+                    expected.extend(words(&[1 + i % 4, 1, 1, 64, 1, 1, 0, 0]));
+                } else {
+                    expected.extend(words(&[0; 8]));
+                }
+            }
+            assert_eq!(
+                bytes(&out, expected.len()),
+                expected,
+                "{name}: private records"
+            );
+        });
     }
 
     /// The encoder `icb_encoder_tail`'s functions take: the commands' word, then `counts`, then

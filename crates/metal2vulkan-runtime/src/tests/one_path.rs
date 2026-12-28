@@ -182,6 +182,10 @@ const ALLOWED: &[(&str, &str)] = &[
         "DriverId(i32) = \"VkDriverId\" {",
     ),
     ("metal2vulkan/src/ash_interop/convert.rs", "DriverId,"),
+    // Operational controls for host captures and diagnostics only.
+    ("metal2vulkan-runtime/src/display_capture.rs", "let roots_only = std::env::var_os(\"REIMS_DISPLAY_INPUT_CAPTURE_ROOTS_ONLY\")"),
+    ("metal2vulkan-runtime/src/display_capture.rs", "let interval_ns = std::env::var(\"REIMS_DISPLAY_INPUT_CAPTURE_INTERVAL_MS\")"),
+    ("metal2vulkan-runtime/src/over/diagnostics.rs", "std::env::var_os(\"M2V_UNBOUND_TEXTURE_WRITE_DIAG\").is_some_and(|value| value == \"1\");"),
     // The registry of the `METAL2VULKAN_*` variables: tool paths, operational settings and
     // diagnostics, never a translation's branch.
     (

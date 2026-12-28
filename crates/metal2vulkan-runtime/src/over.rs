@@ -38,6 +38,11 @@
 //!   as in Metal: a write through one makes the other's image stale, and the other's next use
 //!   takes the first's copy back, then its own copy in. Textures over bytes that do not meet owe
 //!   each other nothing.
+//! - **Render attachments.** A render pass loads its attachment before its draws and stores it
+//!   after them. The pass keeps its attachment image when a shader might write the backing
+//!   through another alias. A store publishes its render area; bytes outside that area still
+//!   come from the backing if a shader may have changed them. An attachment can be written back
+//!   before the pass ends when a draw reaches the backing, then be written by rasterization again.
 //!
 //! Each copy is counted (`Metrics::over_copies`, and its bytes in `Metrics::over_copy_bytes`
 //! and `Metrics::bytes_copied`; a copy over a buffer in an imported block in
@@ -70,6 +75,8 @@ use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 
+pub(crate) mod diagnostics;
+
 /// Bytes of memory a resource lies in: `start..end` of block `block`, from the block's first
 /// byte. Buffers over the same bytes of a block lie in the same span, whatever their ids.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +88,7 @@ pub(crate) struct Span {
 
 impl Span {
     /// Whether the two hold a byte in common.
-    fn meets(self, other: Span) -> bool {
+    pub(crate) fn meets(self, other: Span) -> bool {
         self.block == other.block && meets((self.start, self.end), (other.start, other.end))
     }
 }
@@ -175,6 +182,8 @@ pub(crate) fn copied(texture: Option<&Arc<TextureInner>>) -> u32 {
 pub(crate) struct Overs {
     /// The textures it used; once it has ended, those that lean on the leading copy alone.
     used: Vec<Used>,
+    /// Indices of the current render pass's copied attachments in `used`.
+    rendering: Vec<usize>,
     /// The blocks the used textures lie in.
     under: HashSet<BlockId, BuildHasherDefault<AddressHasher>>,
     /// The memory the segment's commands wrote other than by a copy back.
@@ -211,6 +220,38 @@ struct Used {
     image_stale: bool,
     /// A command wrote the image after its bytes last went back.
     buffer_stale: bool,
+    /// The area written by an active render attachment or still owed by its final store.
+    render_store: Option<RenderStore>,
+}
+
+#[derive(Clone, Copy)]
+struct RenderStore {
+    extent: [u32; 2],
+    active: bool,
+}
+
+impl RenderStore {
+    fn covers(self, copy: OverCopy) -> bool {
+        self.extent
+            == [
+                copy.region.image_extent.width,
+                copy.region.image_extent.height,
+            ]
+    }
+
+    fn copy(self, mut copy: OverCopy) -> OverCopy {
+        let [width, height] = self.extent;
+        let texel = u64::from(copy.unit.bytes);
+        let end = (u64::from(height - 1) * u64::from(copy.region.buffer_row_length)
+            + u64::from(width))
+            * texel;
+        copy.memory.end = copy.memory.start + end;
+        copy.range.1 = copy.range.0 + end;
+        copy.region.image_extent.width = width;
+        copy.region.image_extent.height = height;
+        copy.bytes = u64::from(width) * u64::from(height) * texel;
+        copy
+    }
 }
 
 /// What a held group's ended segments wrote, as [`Overs`] keeps it.
@@ -249,6 +290,7 @@ impl Leans {
 pub(crate) struct Copies {
     pub(crate) back: Vec<OverCopy>,
     pub(crate) into: Vec<OverCopy>,
+    stale_uploads: Vec<(u32, usize)>,
 }
 
 impl Copies {
@@ -272,6 +314,7 @@ impl Overs {
         &mut self,
         reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
         unbound: bool,
+        render_extent: Option<[u32; 2]>,
     ) -> Copies {
         let mut copies = Copies::default();
         for (reached, _) in reached {
@@ -285,7 +328,7 @@ impl Overs {
                     ]
                     .map(|(plane, whole, rows)| {
                         let plane = plane?;
-                        match self.uses(plane, whole, rows, &mut copies) {
+                        match self.uses(plane, whole, rows, &mut copies, render_extent) {
                             true => None,
                             false => plane.in_place_span(),
                         }
@@ -322,6 +365,7 @@ impl Overs {
         whole: bool,
         rows: bool,
         copies: &mut Copies,
+        render_extent: Option<[u32; 2]>,
     ) -> bool {
         if !texture.copied_shared() {
             return false;
@@ -343,10 +387,34 @@ impl Overs {
             });
         }
         if let Some(at) = found {
+            let used = &self.used[at];
+            let reload = used.image_stale && !used.render_store.is_some_and(|store| store.active);
+            // A partial attachment store supplies the render area, while any backing writes
+            // to its remainder must come from the buffer. Merge them there before uploading.
+            // A smaller next pass also cannot take over publication of the old store's extent.
+            let outside_next_pass = render_extent.is_some_and(|[width, height]| {
+                let [old_width, old_height] = used.render_store.map_or(
+                    [
+                        used.copy.region.image_extent.width,
+                        used.copy.region.image_extent.height,
+                    ],
+                    |store| store.extent,
+                );
+                old_width > width || old_height > height
+            });
+            if (reload && used.render_store.is_some()) || outside_next_pass {
+                self.backs(&mut copies.back, |used| used.texture == id);
+            }
             let used = &mut self.used[at];
             used.draw_rows &= rows;
-            if used.image_stale {
+            if reload {
                 if !whole {
+                    if used.buffer_stale
+                        && used.render_store.is_none()
+                        && diagnostics::watch_stale_uploads()
+                    {
+                        copies.stale_uploads.push((id, copies.into.len()));
+                    }
                     copies.into.push(OverCopy {
                         draw_rows: rows,
                         ..used.copy
@@ -376,6 +444,7 @@ impl Overs {
             draw_rows: rows,
             image_stale: false,
             buffer_stale: false,
+            render_store: None,
         });
         true
     }
@@ -385,10 +454,16 @@ impl Overs {
     fn backs(&mut self, back: &mut Vec<OverCopy>, reaches: impl Fn(&Used) -> bool) {
         for used in &mut self.used {
             if used.buffer_stale && reaches(used) {
-                back.push(used.copy);
+                let copy = used
+                    .render_store
+                    .map_or(used.copy, |store| store.copy(used.copy));
+                back.push(copy);
                 used.buffer_stale = false;
+                if used.render_store.is_some_and(|store| !store.active) {
+                    used.render_store = None;
+                }
                 self.ahead -= 1;
-                let pair = (used.copy.memory, used.texture);
+                let pair = (copy.memory, used.texture);
                 if !self.backed.contains(&pair) {
                     self.backed.push(pair);
                 }
@@ -405,6 +480,55 @@ impl Overs {
         reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
         unbound: bool,
     ) {
+        self.writes(reached, unbound, None);
+    }
+
+    /// Begins the part of a render pass whose stores publish only `extent` of each attachment.
+    pub(crate) fn begin_render<'a>(
+        &mut self,
+        reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
+        extent: [u32; 2],
+    ) {
+        self.writes(
+            reached,
+            false,
+            Some(RenderStore {
+                extent,
+                active: true,
+            }),
+        );
+    }
+
+    /// The renderer has executed its final store. A full store supplies the whole image, even if
+    /// the pass's shaders may have written the backing. A partial store leaves the rest to the
+    /// backing, so a later image use can need both directions of copy, in order.
+    pub(crate) fn finish_render(&mut self) {
+        for at in self.rendering.drain(..) {
+            let used = &mut self.used[at];
+            let store = used
+                .render_store
+                .as_mut()
+                .expect("an active attachment has a store");
+            store.active = false;
+            if !used.buffer_stale && used.image_stale {
+                used.buffer_stale = true;
+                self.ahead += 1;
+            }
+            if store.covers(used.copy) {
+                used.image_stale = false;
+            }
+            if !used.buffer_stale {
+                used.render_store = None;
+            }
+        }
+    }
+
+    fn writes<'a>(
+        &mut self,
+        reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
+        unbound: bool,
+        render_store: Option<RenderStore>,
+    ) {
         for (reached, access) in reached {
             if !access.writes() {
                 continue;
@@ -414,9 +538,16 @@ impl Overs {
                     let id = texture.id();
                     if texture.copied_shared() {
                         if let Some(at) = self.used.iter().rposition(|used| used.texture == id) {
-                            let memory = self.used[at].copy.memory;
-                            if !self.used[at].buffer_stale {
-                                self.used[at].buffer_stale = true;
+                            let used = &mut self.used[at];
+                            let memory = used.copy.memory;
+                            if !used.render_store.is_some_and(|store| store.active) {
+                                used.render_store = render_store;
+                                if render_store.is_some() {
+                                    self.rendering.push(at);
+                                }
+                            }
+                            if !used.buffer_stale {
+                                used.buffer_stale = true;
                                 self.ahead += 1;
                             }
                             // The other images over these bytes hold them no longer.
@@ -469,6 +600,7 @@ impl Overs {
     /// At the segment's end: every image a command wrote goes back to its buffer (the copies,
     /// which the caller records), and the textures kept are those that lean on the leading copy.
     pub(crate) fn end(&mut self) -> Vec<OverCopy> {
+        debug_assert!(self.rendering.is_empty());
         let mut back = Vec::new();
         self.backs(&mut back, |_| true);
         self.used.retain(|used| used.leans);
@@ -507,6 +639,9 @@ pub(crate) unsafe fn record(
         let cause = Metric::OtherBarriers;
         record_side(device, command, &copies.back, false, cause, counters);
         record_side(device, command, &copies.into, true, cause, counters);
+    }
+    if !copies.stale_uploads.is_empty() {
+        diagnostics::stale_uploads(copies);
     }
     copies.back.iter().any(|copy| copy.shared)
 }
@@ -604,20 +739,45 @@ pub(crate) unsafe fn record_side(
         );
         for copy in copies {
             match into {
-                true => device.cmd_copy_buffer_to_image(
-                    command,
-                    copy.buffer,
-                    copy.image,
-                    layout(copy),
-                    &[copy.region],
-                ),
-                false => device.cmd_copy_image_to_buffer(
-                    command,
-                    copy.image,
-                    layout(copy),
-                    copy.buffer,
-                    copy_out::regions(&copy.unit, copy.region).as_slice(),
-                ),
+                true => {
+                    device.cmd_copy_buffer_to_image(
+                        command,
+                        copy.buffer,
+                        copy.image,
+                        layout(copy),
+                        &[copy.region],
+                    );
+                    if crate::display_trace::active() {
+                        crate::display_trace::copy(
+                            "m2v_surface_upload",
+                            command,
+                            copy,
+                            copy.region,
+                            layout(copy),
+                        );
+                    }
+                }
+                false => {
+                    let regions = copy_out::regions(&copy.unit, copy.region);
+                    device.cmd_copy_image_to_buffer(
+                        command,
+                        copy.image,
+                        layout(copy),
+                        copy.buffer,
+                        regions.as_slice(),
+                    );
+                    if crate::display_trace::active() {
+                        for &region in regions.as_slice() {
+                            crate::display_trace::copy(
+                                "m2v_surface_copyback",
+                                command,
+                                copy,
+                                region,
+                                layout(copy),
+                            );
+                        }
+                    }
+                }
             }
             counters.over_copied(
                 Some(copy.image),

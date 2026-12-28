@@ -2541,6 +2541,33 @@ fn indirect_range(cx: &mut SelectCx<'_>) {
     cx.push.insert(PushField::IndirectBase);
     let sp = &mut cx.families.stage_io;
     sp.indirect_range = Some(sp.invariant);
+    if cx.profile.fields().draw_parameters
+        && !matches!(cx.entry.ep.stage, AirStage::Vertex { patch: Some(_) })
+    {
+        sp.command_inputs = Some([
+            builtin(
+                sp,
+                B::DrawIndex,
+                IoDir::Input,
+                Shape::U32,
+                StageBuiltin::DrawIndex,
+            ),
+            builtin(
+                sp,
+                B::VertexIndex,
+                IoDir::Input,
+                Shape::U32,
+                StageBuiltin::VertexIndex,
+            ),
+            builtin(
+                sp,
+                B::BaseVertex,
+                IoDir::Input,
+                Shape::U32,
+                StageBuiltin::BaseVertex,
+            ),
+        ]);
+    }
 }
 
 /// Plan the index read of type `ty` of the de-indexed form or the private list form once

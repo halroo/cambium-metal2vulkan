@@ -1527,6 +1527,22 @@ fn the_step_rate_feature_is_enabled_where_reported() {
     assert!(enables
         .extensions
         .contains(&VkExtension::ExtVertexAttributeDivisor));
+
+    // Listing the old name first must still select the name with the first-instance property.
+    device.extensions.push(divisor.to_owned());
+    let both = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(both.extensions.contains(&divisor));
+    assert!(!both.extensions.contains(&older));
+    let enables = shader_enables(&both);
+    assert!(enables
+        .features
+        .contains(&VkFeature::VertexAttributeInstanceRateDivisor));
+    assert!(enables
+        .extensions
+        .contains(&VkExtension::KhrVertexAttributeDivisor));
+    assert!(!enables
+        .extensions
+        .contains(&VkExtension::ExtVertexAttributeDivisor));
 }
 
 /// A device that lists `VK_EXT_fragment_shader_interlock` and reports `fragmentShaderPixelInterlock`
@@ -1713,8 +1729,8 @@ fn barycentrics_are_enabled_where_listed_and_reported() {
 
 /// A device that lists `VK_EXT_mesh_shader` and reports `taskShader`, `meshShader` and
 /// `multiDrawIndirect` is given the extension and all three, and the translator sees them; one
-/// that lacks any one of the three, or reports them without listing the extension, is given none
-/// of them, so the extension is named among those enabled only with its stages. `drawIndirectCount`
+/// that lacks any one of the three or the extension still gets multi-draw if reported,
+/// for inherited indirect commands. `drawIndirectCount`
 /// is not among them: a device without it is given the mesh stages.
 #[test]
 fn mesh_stages_are_enabled_where_listed_with_all_three_features() {
@@ -1753,7 +1769,7 @@ fn mesh_stages_are_enabled_where_listed_with_all_three_features() {
     let mut device = at_the_floor();
     assert_eq!(answer(&device), (0, 0), "at the floor");
     reported(&mut device);
-    assert_eq!(answer(&device), (0, 0), "reported, not listed");
+    assert_eq!(answer(&device), (0, 1), "multi-draw without mesh stages");
     device
         .extensions
         .push(ash::ext::mesh_shader::NAME.to_owned());
@@ -1767,7 +1783,8 @@ fn mesh_stages_are_enabled_where_listed_with_all_three_features() {
             .push(ash::ext::mesh_shader::NAME.to_owned());
         reported(&mut device);
         *(lacking.field)(&mut device.features) = vk::FALSE;
-        assert_eq!(answer(&device), (0, 0), "without {}", lacking.member);
+        let multi = usize::from(device.features.core.multi_draw_indirect == vk::TRUE);
+        assert_eq!(answer(&device), (0, multi), "without {}", lacking.member);
     }
 }
 

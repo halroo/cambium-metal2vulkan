@@ -59,6 +59,7 @@
 //! once at its point; and the host time inside each call, read by [`host_time`] at its call and
 //! at its return, in `shared_flush_nanos` or `shared_invalidate_nanos`.
 
+use crate::command::DeviceLoss;
 use crate::device::{lock, Core};
 use crate::memory::{Memory, MemoryClass};
 use crate::times::host_time;
@@ -303,6 +304,11 @@ impl Coherence {
     /// ranges of every command buffer committed and not yet retired (`settle`), under the lock
     /// that keeps each of them from retiring meanwhile ([`retired`](Self::retired)).
     pub(crate) fn signal_seen(&self, core: &Core) {
+        let _ = self.signal_seen_checked(core);
+    }
+
+    /// Settles GPU writes before an externally visible signal or returns the Vulkan error.
+    pub(crate) fn signal_seen_checked(&self, core: &Core) -> Result<(), DeviceLoss> {
         let mut flight = lock(&self.flight);
         flight.retain(|held| held.strong_count() > 0);
         let mut ranges = Vec::new();
@@ -310,41 +316,61 @@ impl Coherence {
             ranges.extend_from_slice(&held.written);
         }
         merge(&mut ranges);
-        self.settle(core, Point::EventSeen, &ranges);
+        self.settle_checked(core, Point::EventSeen, &ranges)
     }
 
     /// Flushes `ranges` (`vkFlushMappedMemoryRanges`) at `point`, counted and timed; nothing for
     /// none.
     pub(crate) fn flush(&self, core: &Core, point: Point, ranges: &[Range]) {
+        let _ = self.flush_checked(core, point, ranges);
+    }
+
+    pub(crate) fn flush_checked(
+        &self,
+        core: &Core,
+        point: Point,
+        ranges: &[Range],
+    ) -> Result<(), DeviceLoss> {
         if ranges.is_empty() {
-            return;
+            return Ok(());
         }
         // SAFETY: each range is of an allocation the runtime maps whole and keeps while the range
         // is named (a block a command buffer or upload keeps, a staging region, the zero source),
         // its ends at atoms or the allocation's end.
-        let (failed, nanos) = with_mapped(ranges, |mapped| unsafe {
+        let (result, nanos) = with_mapped(ranges, |mapped| unsafe {
             let called = host_time();
-            let failed = core.device.flush_mapped_memory_ranges(mapped).is_err();
-            (failed, host_time().saturating_sub(called))
+            let result = core.device.flush_mapped_memory_ranges(mapped);
+            (result, host_time().saturating_sub(called))
         });
         let call = Call::Flush(point);
-        core.counters.coherence(call, bytes(ranges), nanos, failed);
+        core.counters
+            .coherence(call, bytes(ranges), nanos, result.is_err());
+        result.map_err(DeviceLoss::of("vkFlushMappedMemoryRanges"))
     }
 
     /// Flushes `ranges`, then invalidates them (`vkInvalidateMappedMemoryRanges`), at `point`,
     /// counted and each call timed: the GPU's writes there are visible to the host's reads after
     /// it, and the host's own writes made before it are kept. Nothing for none.
     pub(crate) fn settle(&self, core: &Core, point: Point, ranges: &[Range]) {
+        let _ = self.settle_checked(core, point, ranges);
+    }
+
+    pub(crate) fn settle_checked(
+        &self,
+        core: &Core,
+        point: Point,
+        ranges: &[Range],
+    ) -> Result<(), DeviceLoss> {
         if ranges.is_empty() {
-            return;
+            return Ok(());
         }
         // SAFETY: as in `flush`.
         let [(flushed, flush_nanos), (invalidated, invalidate_nanos)] =
             with_mapped(ranges, |mapped| unsafe {
                 let called = host_time();
-                let flushed = core.device.flush_mapped_memory_ranges(mapped).is_err();
+                let flushed = core.device.flush_mapped_memory_ranges(mapped);
                 let returned = host_time();
-                let invalidated = core.device.invalidate_mapped_memory_ranges(mapped).is_err();
+                let invalidated = core.device.invalidate_mapped_memory_ranges(mapped);
                 let after = host_time();
                 [
                     (flushed, returned.saturating_sub(called)),
@@ -353,8 +379,15 @@ impl Coherence {
             });
         let bytes = bytes(ranges);
         let counters = &core.counters;
-        counters.coherence(Call::Flush(point), bytes, flush_nanos, flushed);
-        counters.coherence(Call::Invalidate, bytes, invalidate_nanos, invalidated);
+        counters.coherence(Call::Flush(point), bytes, flush_nanos, flushed.is_err());
+        counters.coherence(
+            Call::Invalidate,
+            bytes,
+            invalidate_nanos,
+            invalidated.is_err(),
+        );
+        flushed.map_err(DeviceLoss::of("vkFlushMappedMemoryRanges"))?;
+        invalidated.map_err(DeviceLoss::of("vkInvalidateMappedMemoryRanges"))
     }
 }
 

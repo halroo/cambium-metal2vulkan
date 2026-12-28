@@ -39,7 +39,7 @@
 //! element, which a draw pushes in place of the texture's own while it reads an attachment of its
 //! pass through the texture (`crate::render_encoder`). Through the attachment feedback loop it is
 //! the texture's sampled view in the feedback layout, written with element `i` for a texture whose
-//! image a pass may move there; on a device without the loop it is the texture's view of its
+//! image a pass may move there. For a copy it is the texture's view of its
 //! image's shadow, written at the first draw that reads through it where the texture still owns
 //! the index (`crate::shadow`). It is a null descriptor otherwise. No index of a grant reaches it.
 //!
@@ -72,6 +72,7 @@
 
 use crate::counters::{Counters, Gauge, Metric, Part};
 use crate::device::lock;
+use crate::display_capture::{self, DescriptorKey};
 use crate::error::{Error, Limit, Refusal};
 use crate::floor::{
     BelowFloor, Missing, LEVEL_ELEMENTS, LEVEL_RUN, SAMPLERS, SAMPLER_ARRAYS, SAMPLER_ELEMENTS,
@@ -229,6 +230,12 @@ impl Bits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Owner(u64);
 
+impl Owner {
+    pub(crate) fn serial(self) -> u64 {
+        self.0
+    }
+}
+
 /// An object placed at an index ([`Grants::place`]).
 pub(crate) struct Placed {
     /// The object's owner word.
@@ -378,9 +385,15 @@ impl Elements {
 
 /// Set 1, its layouts, its default samplers, and the grants of its indices.
 pub(crate) struct Arrays {
-    /// Set 0's layout: empty, or, on a device that binds a kernel's buffer arguments
-    /// ([`buffer_bindings`]), the kernel's storage buffers.
+    /// Set 0's layout: immutable preset samplers, plus, on a device that binds a kernel's buffer
+    /// arguments ([`buffer_bindings`]), the kernel's storage and uniform buffers.
     first: vk::DescriptorSetLayout,
+    /// Pool holding `preset_set0`, the default set 0 bound before any buffer views are written.
+    preset_pool: vk::DescriptorPool,
+    /// Default set 0 carrying the immutable preset samplers.
+    preset_set0: vk::DescriptorSet,
+    /// Immutable preset samplers attached to set 0's layout.
+    presets: [vk::Sampler; crate::presets::PRESET_SAMPLER_COUNT],
     /// Set 1's layout.
     layout: vk::DescriptorSetLayout,
     /// The pool of the one set, which destroying it frees.
@@ -432,12 +445,13 @@ impl Arrays {
     /// array beside set 1's.
     pub(crate) unsafe fn new(
         device: &ash::Device,
+        profile: &metal2vulkan::device::DeviceProfile,
         counters: &Counters,
         (buffers, planes, inputs): (u32, bool, bool),
     ) -> Result<Arrays, Error> {
         let mut made = Made::default();
         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
-        let arrays = unsafe { made.make(device, counters, (buffers, planes, inputs)) };
+        let arrays = unsafe { made.make(device, profile, counters, (buffers, planes, inputs)) };
         if arrays.is_err() {
             // SAFETY: nothing else holds what was made.
             unsafe { made.destroy(device, counters) };
@@ -448,6 +462,55 @@ impl Arrays {
     /// Set 1, which each command buffer binds once, before its first pipeline.
     pub(crate) fn set(&self) -> vk::DescriptorSet {
         self.set
+    }
+
+    /// Default set 0 carrying the immutable preset samplers, bound with set 1 before a segment's
+    /// first pipeline.
+    pub(crate) fn preset_set0(&self) -> vk::DescriptorSet {
+        self.preset_set0
+    }
+
+    pub(crate) fn watch_sampled_descriptor(
+        &self,
+        capture: u32,
+        key: DescriptorKey,
+        command: vk::CommandBuffer,
+    ) -> Option<u64> {
+        if key.element >= SAMPLED_ELEMENTS {
+            return None;
+        }
+        let grants = lock(&self.grants);
+        let owner = grants.owners[IndexClass::Texture.slot()]
+            .get((key.element % TEXTURES) as usize)
+            .copied()
+            .unwrap_or(0);
+        display_capture::watch_descriptor(capture, key, command, owner);
+        Some(owner)
+    }
+
+    /// Observes descriptor writes under the existing grants lock so owner changes stay ordered.
+    fn trace_sampled(
+        &self,
+        device: &ash::Device,
+        index: u32,
+        owner: Option<Owner>,
+        views: [Option<vk::ImageView>; 2],
+    ) {
+        if display_capture::watches_descriptors() {
+            for (element, view) in [index, index + TEXTURES].into_iter().zip(views) {
+                if let Some(view) = view {
+                    display_capture::descriptor_changed(
+                        DescriptorKey {
+                            device: device.handle(),
+                            set: self.set,
+                            element,
+                        },
+                        owner.map_or(0, Owner::serial),
+                        view,
+                    );
+                }
+            }
+        }
     }
 
     /// The set layouts of every pipeline: set 0, then set 1.
@@ -587,6 +650,12 @@ impl Arrays {
             elements.texels = texels.or(displaced.then_some([vk::BufferView::null(); 2]));
             // SAFETY: the caller's contract; the texture owns the index, and the lock is held.
             unsafe { self.write(device, index, &elements) };
+            self.trace_sampled(
+                device,
+                index,
+                Some(owner),
+                [elements.sampled.map(|v| v.0), elements.second.map(|v| v.0)],
+            );
             Ok(owner)
         })
     }
@@ -627,6 +696,12 @@ impl Arrays {
         elements.texels = Some(views);
         // SAFETY: the caller's contract; the texture buffer owns the index, and the lock is held.
         unsafe { self.write(device, index, &elements) };
+        self.trace_sampled(
+            device,
+            index,
+            Some(owner),
+            [elements.sampled.map(|v| v.0), elements.second.map(|v| v.0)],
+        );
         Ok(owner)
     }
 
@@ -653,6 +728,8 @@ impl Arrays {
             // before its elements are null.
             unsafe { self.write(device, index, &elements) };
             counters.fall(Gauge::DescriptorSlots);
+            let null = vk::ImageView::null();
+            self.trace_sampled(device, index, None, [Some(null), Some(null)]);
         }
     }
 
@@ -665,7 +742,7 @@ impl Arrays {
     /// Writes the second element of the texture of `owner` at `index` with `view`, its view of its
     /// image's shadow, in `layout`, the shadow's home layout (shader-read-only, or general under
     /// unified image layouts), where the texture still owns the index: a draw reads an attachment
-    /// through it on a device without the attachment feedback loop (`crate::shadow`). A displaced
+    /// through it when the image takes a shadow (`crate::shadow`). A displaced
     /// texture writes nothing: the element is its displacer's, which wrote it null.
     ///
     /// # Safety
@@ -686,6 +763,7 @@ impl Arrays {
             };
             // SAFETY: the caller's contract; the texture owns the index, and the lock is held.
             unsafe { self.write(device, index, &elements) };
+            self.trace_sampled(device, index, Some(owner), [None, Some(view)]);
         }
     }
 
@@ -716,6 +794,7 @@ impl Arrays {
             // before its elements are null.
             unsafe { self.write(device, index, &elements) };
             counters.fall(Gauge::DescriptorSlots);
+            self.trace_sampled(device, index, None, [Some(null), Some(null)]);
         }
     }
 
@@ -1132,6 +1211,8 @@ impl Arrays {
     pub(crate) unsafe fn destroy(&self, device: &ash::Device, counters: &Counters) {
         let made = Made {
             first: Some(self.first),
+            preset_pool: Some(self.preset_pool),
+            presets: Some(self.presets),
             layout: Some(self.layout),
             pool: Some(self.pool),
             plain: Some(self.plain),
@@ -1154,6 +1235,8 @@ impl Arrays {
 #[derive(Default)]
 struct Made {
     first: Option<vk::DescriptorSetLayout>,
+    preset_pool: Option<vk::DescriptorPool>,
+    presets: Option<[vk::Sampler; crate::presets::PRESET_SAMPLER_COUNT]>,
     layout: Option<vk::DescriptorSetLayout>,
     pool: Option<vk::DescriptorPool>,
     plain: Option<vk::Sampler>,
@@ -1170,17 +1253,118 @@ impl Made {
     unsafe fn make(
         &mut self,
         device: &ash::Device,
+        profile: &metal2vulkan::device::DeviceProfile,
         counters: &Counters,
         (buffers, planes, inputs): (u32, bool, bool),
     ) -> Result<Arrays, Error> {
-        let bindings = buffer_bindings(buffers);
-        let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        let default = |compare: bool| {
+            let info = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::NEAREST)
+                .min_filter(vk::Filter::NEAREST)
+                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .max_lod(vk::LOD_CLAMP_NONE)
+                .compare_enable(compare)
+                .compare_op(vk::CompareOp::NEVER);
+            // SAFETY: the device is live.
+            let sampler = unsafe { device.create_sampler(&info, None) }
+                .map_err(Error::vulkan("vkCreateSampler"))?;
+            counters.rise(Gauge::DeviceSamplers);
+            Ok::<_, Error>(sampler)
+        };
+        let plain = default(false)?;
+        self.plain = Some(plain);
+        let compare = default(true)?;
+        self.compare = Some(compare);
+        // SAFETY: the device is live and `plain` was made on it above.
+        let presets = unsafe { crate::presets::create_preset_samplers(device, profile, plain) }?;
+        self.presets = Some(presets);
+
+        let mut bindings = buffer_bindings(buffers);
+        for (idx, slot) in presets.iter().enumerate() {
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(crate::presets::PRESET_SAMPLER_FIRST + idx as u32)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::ALL)
+                    .immutable_samplers(std::slice::from_ref(slot)),
+            );
+        }
+        let mut first_flags =
+            vec![vk::DescriptorBindingFlags::PARTIALLY_BOUND; buffers as usize];
+        first_flags.resize(bindings.len(), vk::DescriptorBindingFlags::empty());
+        let mut first_binding_flags =
+            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&first_flags);
+        let first = vk::DescriptorSetLayoutCreateInfo::default()
+            .bindings(&bindings)
+            .push_next(&mut first_binding_flags);
         // SAFETY: the device is live.
         unsafe { supported(device, &first, 0) }?;
         // SAFETY: the device is live.
         let first = unsafe { device.create_descriptor_set_layout(&first, None) }
             .map_err(Error::vulkan("vkCreateDescriptorSetLayout"))?;
         self.first = Some(first);
+
+        let mut p0_sizes = Vec::with_capacity(3);
+        if buffers > 0 {
+            p0_sizes.push(vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: KERNEL_BUFFER_BINDINGS,
+            });
+            if buffers > KERNEL_BUFFER_BINDINGS {
+                p0_sizes.push(vk::DescriptorPoolSize {
+                    ty: vk::DescriptorType::UNIFORM_BUFFER,
+                    descriptor_count: KERNEL_BUFFER_BINDINGS,
+                });
+            }
+        }
+        p0_sizes.push(vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::SAMPLER,
+            descriptor_count: crate::presets::PRESET_SAMPLER_COUNT as u32,
+        });
+        let p0_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&p0_sizes);
+        // SAFETY: the device is live.
+        let preset_pool = unsafe { device.create_descriptor_pool(&p0_info, None) }
+            .map_err(Error::vulkan("vkCreateDescriptorPool"))?;
+        self.preset_pool = Some(preset_pool);
+        let first_layouts = [first];
+        let p0_alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(preset_pool)
+            .set_layouts(&first_layouts);
+        // SAFETY: the pool is sized for one set of `first`.
+        let preset_set0 = unsafe { device.allocate_descriptor_sets(&p0_alloc) }
+            .map_err(Error::vulkan("vkAllocateDescriptorSets"))?[0];
+        if buffers > 0 {
+            let null_bufs = [vk::DescriptorBufferInfo {
+                buffer: vk::Buffer::null(),
+                offset: 0,
+                range: vk::WHOLE_SIZE,
+            }; KERNEL_BUFFER_BINDINGS as usize];
+            let mut p0_writes = Vec::with_capacity(2);
+            p0_writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(preset_set0)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&null_bufs),
+            );
+            if buffers > KERNEL_BUFFER_BINDINGS {
+                p0_writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(preset_set0)
+                        .dst_binding(KERNEL_BUFFER_BINDINGS)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(&null_bufs),
+                );
+            }
+            // SAFETY: `preset_set0` is new and `nullDescriptor` is enabled.
+            unsafe { device.update_descriptor_sets(&p0_writes, &[]) };
+        }
         // SAFETY: the device is live, with the update-after-bind features of each binding's type
         // (the floor's).
         let layout = unsafe {
@@ -1274,31 +1458,13 @@ impl Made {
         // SAFETY: the pool is the device's, sized for one set of this layout.
         let set = unsafe { device.allocate_descriptor_sets(&info) }
             .map_err(Error::vulkan("vkAllocateDescriptorSets"))?[0];
-        let default = |compare: bool| {
-            let info = vk::SamplerCreateInfo::default()
-                .mag_filter(vk::Filter::NEAREST)
-                .min_filter(vk::Filter::NEAREST)
-                .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                .max_lod(vk::LOD_CLAMP_NONE)
-                .compare_enable(compare)
-                .compare_op(vk::CompareOp::NEVER);
-            // SAFETY: the device is live.
-            let sampler = unsafe { device.create_sampler(&info, None) }
-                .map_err(Error::vulkan("vkCreateSampler"))?;
-            counters.rise(Gauge::DeviceSamplers);
-            Ok::<_, Error>(sampler)
-        };
-        let plain = default(false)?;
-        self.plain = Some(plain);
-        let compare = default(true)?;
-        self.compare = Some(compare);
         // SAFETY: the set is the device's and no command buffer uses it yet.
         unsafe { fill(device, set, plain, compare) };
         Ok(Arrays {
             first,
+            preset_pool,
+            preset_set0,
+            presets,
             layout,
             pool,
             set,
@@ -1322,9 +1488,8 @@ impl Made {
     unsafe fn destroy(&self, device: &ash::Device, counters: &Counters) {
         // SAFETY: the caller's contract; destroying the pool frees its set.
         unsafe {
-            for sampler in [self.plain, self.compare].into_iter().flatten() {
-                device.destroy_sampler(sampler, None);
-                counters.fall(Gauge::DeviceSamplers);
+            if let Some(pool) = self.preset_pool {
+                device.destroy_descriptor_pool(pool, None);
             }
             if let Some(pool) = self.pool {
                 device.destroy_descriptor_pool(pool, None);
@@ -1342,6 +1507,17 @@ impl Made {
                 .flatten()
             {
                 device.destroy_descriptor_set_layout(layout, None);
+            }
+            if let Some(presets) = self.presets {
+                for sampler in presets {
+                    if Some(sampler) != self.plain && sampler != vk::Sampler::null() {
+                        device.destroy_sampler(sampler, None);
+                    }
+                }
+            }
+            for sampler in [self.plain, self.compare].into_iter().flatten() {
+                device.destroy_sampler(sampler, None);
+                counters.fall(Gauge::DeviceSamplers);
             }
         }
     }
@@ -1537,6 +1713,35 @@ pub(crate) fn layout_counts() -> [u32; 7] {
     counts
 }
 
+/// Extend the first descriptor of each binding to its entire array. The source
+/// is always an initialized prefix and ends at or before the destination.
+/// Copies are ordered within a single vkUpdateDescriptorSets call.
+pub(crate) fn default_copies(set: vk::DescriptorSet) -> Vec<vk::CopyDescriptorSet<'static>> {
+    let counts = layout_counts();
+    let capacity = counts
+        .iter()
+        .map(|n| n.next_power_of_two().ilog2() as usize)
+        .sum();
+    let mut copies = Vec::with_capacity(capacity);
+    for ((binding, _, _), count) in BINDINGS.into_iter().zip(counts) {
+        let mut filled = 1;
+        while filled < count {
+            let len = filled.min(count - filled);
+            copies.push(
+                vk::CopyDescriptorSet::default()
+                    .src_set(set)
+                    .src_binding(binding)
+                    .dst_set(set)
+                    .dst_binding(binding)
+                    .dst_array_element(filled)
+                    .descriptor_count(len),
+            );
+            filled += len;
+        }
+    }
+    copies
+}
+
 /// Writes every element of `set` its default: a null descriptor in each texture and texel-buffer
 /// array, the sampled-texture array's second elements and the storage-texture array's level
 /// elements among them, `plain` in the plain and integer-texture sampler arrays and `compare` in
@@ -1552,20 +1757,13 @@ unsafe fn fill(
     plain: vk::Sampler,
     compare: vk::Sampler,
 ) {
-    let sampled = vec![
-        vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        SAMPLED_ELEMENTS as usize
-    ];
-    let storage = vec![
-        vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL);
-        (TEXTURES + LEVEL_ELEMENTS) as usize
-    ];
-    let samplers = |sampler| {
-        vec![vk::DescriptorImageInfo::default().sampler(sampler); SAMPLER_ELEMENTS as usize]
-    };
-    let (plains, compares) = (samplers(plain), samplers(compare));
-    let texels = vec![vk::BufferView::null(); TEXTURES as usize];
+    let sampled =
+        [vk::DescriptorImageInfo::default()
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let storage = [vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL)];
+    let plains = [vk::DescriptorImageInfo::default().sampler(plain)];
+    let compares = [vk::DescriptorImageInfo::default().sampler(compare)];
+    let texels = [vk::BufferView::null()];
     let writes = [
         write(
             set,
@@ -1610,9 +1808,10 @@ unsafe fn fill(
             &texels,
         ),
     ];
-    // SAFETY: the caller's contract; a null image or buffer view is a null descriptor under
-    // `nullDescriptor`, and each sampler is the device's.
-    unsafe { device.update_descriptor_sets(&writes, &[]) };
+    let copies = default_copies(set);
+    // SAFETY: the null descriptors and device samplers are valid under the caller's
+    // contract. Vulkan applies all writes before the non-overlapping copies.
+    unsafe { device.update_descriptor_sets(&writes, &copies) };
 }
 
 /// The write of `views` into texel-buffer `binding` of `set`, from its first element.

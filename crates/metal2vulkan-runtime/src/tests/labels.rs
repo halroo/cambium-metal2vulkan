@@ -86,6 +86,7 @@ labels! {
     AFenceOfFlags2OrdersDeviceDataAcrossWaves = "a_fence_of_flags_2_orders_device_data_across_waves",
     AFenceOfFlags3OrdersDeviceDataAcrossWaves = "a_fence_of_flags_3_orders_device_data_across_waves",
     AFenceOfFlags3OrdersThreadgroupDataAcrossWaves = "a_fence_of_flags_3_orders_threadgroup_data_across_waves",
+    AbandonedVisibility = "abandoned_visibility",
     AliasApart = "alias_apart",
     AliasBuffers = "alias_buffers",
     AliasDraw = "alias_draw",
@@ -131,6 +132,7 @@ labels! {
     ArgumentTierWritable = "argument_tier_writable",
     AttachmentClear = "attachment_clear",
     AttachmentLevels = "attachment_levels",
+    AttachmentReadOverBuffer = "attachment_read_over_buffer",
     AttachmentReads = "attachment_reads",
     AttachmentViewsArray = "attachment_views_array",
     AttachmentViewsCube = "attachment_views_cube",
@@ -358,6 +360,7 @@ labels! {
     DeepThreadgroupsLiteralSizes = "deep_threadgroups_literal_sizes",
     DefaultSamplePositions = "default_sample_positions",
     DepthPlanes = "depth_planes",
+    DepthStencilAttachmentRead = "depth_stencil_attachment_read",
     DepthStencilCopy = "depth_stencil_copy",
     DepthStencilRoute = "depth_stencil_route",
     DeviceLoss = "device_loss",
@@ -367,6 +370,7 @@ labels! {
     DispatchTilesRequired = "dispatch_tiles_required",
     DispatchTilesVariant = "dispatch_tiles_variant",
     DivergentInterpolation = "divergent_interpolation",
+    DmaBufFeedback = "dma_buf_feedback",
     DmaBufModifierAllocations = "dma_buf_modifier_allocations",
     DmaBufModifierFds = "dma_buf_modifier_fds",
     DmaBufModifierForms = "dma_buf_modifier_forms",
@@ -380,6 +384,7 @@ labels! {
     DrawAbsentRead = "draw_absent_read",
     DrawAfterSampleCopy = "draw_after_sample_copy",
     DrawAmplificationCount = "draw_amplification_count",
+    DrawArgumentOffset = "draw_argument_offset",
     DrawBaseInstance = "draw_base_instance",
     DrawChromaAliveInstructions = "draw_chroma_alive_instructions",
     DrawConstantStep = "draw_constant_step",
@@ -400,6 +405,7 @@ labels! {
     DrawLines = "draw_lines",
     DrawLocks = "draw_locks",
     DrawMisalignedAddress = "draw_misaligned_address",
+    DrawOffsetWord = "draw_offset_word",
     DrawOffsets = "draw_offsets",
     DrawPatches = "draw_patches",
     DrawPatchesBaseInstance = "draw_patches_base_instance",
@@ -434,6 +440,7 @@ labels! {
     EventConfirmedReads = "event_confirmed_reads",
     EventHostAbove = "event_host_above",
     EventHostFloor = "event_host_floor",
+    EventHostLoss = "event_host_loss",
     EventHostSetBetween = "event_host_set_between",
     EventHostWaits = "event_host_waits",
     EventLargestValue = "event_largest_value",
@@ -514,6 +521,7 @@ labels! {
     FreeWindowMark = "free_window_mark",
     FreeWindowTake = "free_window_take",
     FunctionTables = "function_tables",
+    HalfDiscardCases = "half_discard_cases",
     HalfSimdReductions = "half_simd_reductions",
     HandlerOrders = "handler_orders",
     HandlerSetsLaterWait = "handler_sets_later_wait",
@@ -557,6 +565,11 @@ labels! {
     IcbEmptiesReset031 = "icb_empties_reset_0_31",
     IcbEmptiesReset1631 = "icb_empties_reset_16_31",
     IcbEmptiesReset3263 = "icb_empties_reset_32_63",
+    IcbDispatchCounts = "icb_dispatch_counts",
+    IcbDispatchExecution = "icb_dispatch_execution",
+    IcbDispatchStorage = "icb_dispatch_storage",
+    IcbInheritedAttributes = "icb_inherited_attributes",
+    IcbInheritedTriangles = "icb_inherited_triangles",
     IcbEncodedDraws = "icb_encoded_draws",
     IcbEncodedIndexedPatchDraws = "icb_encoded_indexed_patch_draws",
     IcbEncodedPatchDraws = "icb_encoded_patch_draws",
@@ -644,6 +657,7 @@ labels! {
     LargeBuffer = "large_buffer",
     LargeBufferReleased = "large_buffer_released",
     LateQuiesceDrop = "late_quiesce_drop",
+    LateTexture = "late_texture",
     LaterCellsLines = "later_cells_lines",
     LaterCellsPoints = "later_cells_points",
     Layered = "layered",
@@ -663,6 +677,8 @@ labels! {
     LodClampVariantsFull = "lod_clamp_variants_full",
     LodClampVariantsKept = "lod_clamp_variants_kept",
     LodClampVariantsLoop = "lod_clamp_variants_loop",
+    LogicalPartsLifecycle = "logical_parts_lifecycle",
+    LogicalPartsOrder = "logical_parts_order",
     LoopEnables = "loop_enables",
     LostWritesDiscard = "lost_writes_discard",
     LostWritesEarlyTests = "lost_writes_early_tests",
@@ -778,6 +794,8 @@ labels! {
     Over = "over",
     OverAliases = "over_aliases",
     OverAliveInstructions = "over_alive_instructions",
+    OverAttachmentAndUnrelatedWrite = "over_attachment_and_unrelated_write",
+    OverAttachmentWrite = "over_attachment_write",
     OverCauses = "over_causes",
     OverCopiedLife = "over_copied_life",
     OverCopyLayouts = "over_copy_layouts",
@@ -791,6 +809,7 @@ labels! {
     OverManagedHeld = "over_managed_held",
     OverManagedReleased = "over_managed_released",
     OverManagedUncommitted = "over_managed_uncommitted",
+    OverPartialAttachmentStore = "over_partial_attachment_store",
     OverQueryBack = "over_query_back",
     OverQueryBackOnce = "over_query_back_once",
     OverReach = "over_reach",
@@ -1245,18 +1264,33 @@ fn uses(text: &str) -> Vec<Use> {
     out
 }
 
+/// Include tests in submodules alongside their parent modules.
+fn test_sources() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![crate::tests::crate_dir().join("src").join("tests")];
+    let mut paths = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", dir.display()))
+        {
+            let entry = entry.expect("a directory entry");
+            let path = entry.path();
+            if entry.file_type().expect("a directory entry type").is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
 /// The tests' sources name each row of the table exactly once, in a test function or at a
 /// module's level (a test-making macro's rows), never in a helper two tests could call: no two
 /// tests print under one label.
 #[test]
 fn every_label_is_named_by_one_test() {
-    let dir = crate::tests::crate_dir().join("src").join("tests");
-    let mut paths: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|error| panic!("reading {}: {error}", dir.display()))
-        .map(|entry| entry.expect("a directory entry").path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
-        .collect();
-    paths.sort();
+    let paths = test_sources();
     let mut named: std::collections::BTreeMap<String, Vec<(String, String)>> = Label::ALL
         .iter()
         .map(|label| (format!("{label:?}"), Vec::new()))
@@ -1318,13 +1352,7 @@ fn every_label_is_named_by_one_test() {
 #[test]
 fn every_matrix_record_is_printed_under_a_label() {
     const RECORD: &str = "M2V-MATRIX ";
-    let dir = crate::tests::crate_dir().join("src").join("tests");
-    let mut paths: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|error| panic!("reading {}: {error}", dir.display()))
-        .map(|entry| entry.expect("a directory entry").path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
-        .collect();
-    paths.sort();
+    let paths = test_sources();
     let mut problems = Vec::new();
     for path in &paths {
         let file = path.file_name().unwrap_or_default().to_string_lossy();

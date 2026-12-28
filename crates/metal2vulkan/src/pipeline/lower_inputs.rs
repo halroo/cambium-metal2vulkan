@@ -250,9 +250,11 @@ pub struct LoweringInputs {
     /// (`supportIndirectCommandBuffers`): a vertex function reads the execution range at
     /// `PushField::IndirectRange` and its command, `PushField::IndirectSequence` plus
     /// `PushField::IndirectBase`, in its first block, and an invocation of a command outside the
-    /// range (`command - location >= length`, in `u32`) stores its `[[position]]` as `(2, 2, 2,
+    /// range (before its location or at least its length past it) stores its `[[position]]` as `(2, 2, 2,
     /// 1)`, outside every clip volume, and returns before the body, so its command draws nothing
     /// and writes no memory. A direct draw of the state is pushed a range of every command.
+    /// For inherited triangles the sequence is [`super::IndirectDrawLayout::INHERITED_SEQUENCE`]
+    /// and the range field points to [`super::IndirectDrawLayout::inherited_parameters`].
     /// `Device::compile_render_pipeline` sets it for a `Function` vertex stage of a descriptor that
     /// sets the flag, whose vertex function then pulls every attribute it reads. Any other function
     /// compiles as without it.
@@ -371,6 +373,14 @@ pub struct LoweringInputs {
     /// none.
     #[cfg_attr(feature = "serde", serde(default))]
     pub partial_threadgroups: bool,
+    /// A compute indirect command's threadgroup within a workgroup large enough to
+    /// hold it. The kernel reads its grid and nominal threadgroup size from the
+    /// [`DispatchExecution`](crate::pipeline::DispatchExecution) region at
+    /// `PushField::ReplayRegionAddress`. Inactive lanes participate in required
+    /// barriers but perform no user work. Use the physical workgroup size for
+    /// specialization and a maximum no larger than its volume for preparation.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub indirect_threadgroups: bool,
     /// Texture slots bound in one of Apple's extended-range formats
     /// (`VariantKey::extended_range`): each such slot is declared as an image of the format's raw
     /// unsigned texels (`metal::format::ExtendedRange::raw_format`), whose reads decode Metal's
@@ -718,6 +728,11 @@ pub struct LoweringInputs {
     /// held to its alignment, is ignored.
     #[cfg_attr(feature = "serde", serde(default))]
     pub word_bound_buffers: BTreeSet<SlotRef>,
+    /// Allow a vertex function with no instance inputs to read the low word of its
+    /// buffer address from the instance index times a byte stride. A binder opting in
+    /// must fill `PushField::DrawBufferStride`. Off by default.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub draw_buffer_word: bool,
     /// Whether a kernel reads its constant-space buffer arguments through uniform buffers of set
     /// 0 where the device binds them so (`DeviceProfile::binds_constant_buffers`): each one the
     /// kernel only reads, in units of 32 bits or wider, with no ordered or atomic access, that no
@@ -825,6 +840,12 @@ pub struct LoweringInputs {
     /// input; a function with no such access compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub texture_rows: bool,
+    /// Let a kernel take the first-level size of a directly sampled 2D slot from
+    /// `PushField::TextureExtent` where the push window has room. The consumer supplies
+    /// the bound view's width and height on each dispatch. Only ordinary float samples
+    /// under `SpecKey::NoExtendedRangeSlots` use them. Defaults to image queries.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub texture_extents: bool,
 }
 
 /// How a fragment function writes a color attachment of `BGR10_XR` or `BGRA10_XR`

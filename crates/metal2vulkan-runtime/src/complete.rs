@@ -37,38 +37,43 @@ use crate::submit::{Ended, Finished, Upload};
 use crate::times::{self, Calibration, OwnEnd, Spans, Spent};
 use ash::vk;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// How long [`Done::wait`] waits on the GPU at a time before it checks for a loss, how long
+/// How long the completion thread and [`Done::wait`] wait on the GPU between host checks, how long
 /// [`wait_through`] pauses after a failed call before it calls again, and how long a submission
 /// or a recording that failed for want of memory waits for the block-maker thread's frees before
 /// its retry (`crate::submit`, `crate::record`).
 pub(crate) const LOSS_POLL: Duration = Duration::from_millis(100);
 
-/// Calls `wait`, a host wait on what the GPU has pending, again until it succeeds or the device
-/// is lost: a loss it reports, or one the runtime has seen, leaves nothing pending (Lost Device:
-/// "a return value of VK_ERROR_DEVICE_LOST is equivalent to VK_SUCCESS"), while a failure for want
-/// of memory, or `VK_ERROR_UNKNOWN`, says nothing of what is pending, so the next call comes
-/// [`LOSS_POLL`] later. A failure that lasts on a live device waits as long as it lasts.
+/// One host wait, including the device tests' failure before entering the driver.
+fn wait_call(
+    _core: &Core,
+    wait: impl FnOnce() -> Result<(), vk::Result>,
+) -> Result<(), vk::Result> {
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    if _core
+        .fail_waits
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.checked_sub(1)
+        })
+        .is_ok()
+    {
+        return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+    }
+    wait()
+}
+
+/// Retry an inconclusive wait, even during loss handling. A failed submission or a consumer
+/// report can stop the runtime while older batches are still using the device. Only the
+/// driver's idle wait succeeding or returning `VK_ERROR_DEVICE_LOST` releases their resources.
+/// A progress wait can separately abandon an unsignalled value after a loss ([`Done::wait`]).
 pub(crate) fn wait_through(core: &Core, mut wait: impl FnMut() -> Result<(), vk::Result>) {
     loop {
-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        let failed = (core.fail_waits)
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok();
-        #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
-        let failed = false;
-        let result = match failed {
-            true => Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
-            false => wait(),
-        };
+        let result = wait_call(core, &mut wait);
         match result {
             Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => return,
-            Err(_) if core.work.lock().lost() => return,
             Err(_) => std::thread::sleep(LOSS_POLL),
         }
     }
@@ -86,6 +91,9 @@ pub(crate) struct Done {
     /// The highest progress value the completion thread has seen reached, or, at a loss, that
     /// the lost device's idle wait covered.
     completed: AtomicU64,
+    /// Set lock-free when work enters flight so a brief post-retirement spin avoids parking the
+    /// completion thread across back-to-back dispatches.
+    notified: AtomicBool,
     /// For the device tests: the step of its round the completion thread last entered
     /// ([`Done::enter`], [`Done::stall`]).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -259,6 +267,7 @@ impl Done {
             progress,
             wake,
             completed: AtomicU64::new(0),
+            notified: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             step: Mutex::new("none yet".to_owned()),
         })
@@ -413,15 +422,12 @@ impl Done {
     /// work in flight), a thread that already waits for the progress semaphore is left to wait,
     /// unless a wake is owed.
     ///
-    /// `vkSignalSemaphore` fails only for want of memory or with `VK_ERROR_UNKNOWN`, never with a
-    /// loss. A wake whose signal fails leaves the thread in its wait and is owed: the thread stays
-    /// marked waiting on the GPU, so the next wake from any thread, flight-only ones included,
-    /// signals again at a higher value, which the thread's wait also meets. The limit: a failed
-    /// wake that no later wake follows waits for the wait's other semaphores. Where nothing is in
-    /// flight, those are signals of batches that completed; where something is, a listener or an
-    /// end waits for the front batch, a deadlock only where that batch waits on a host signal the
-    /// listener or the end's handlers would give.
+    /// A failed signal leaves the thread marked waiting. The next wake, including one for
+    /// more work in flight, retries at a higher value. If nothing else arrives, the thread
+    /// sees the owed wake at the end of its current wait interval. A listener it must run can
+    /// itself be the only way for the GPU to make progress.
     fn wake(&self, state: &mut DoneState, core: &Core, flight_only: bool) {
+        self.notified.store(true, Ordering::Release);
         match state.waiting {
             Waiting::Not => return,
             Waiting::Gpu { progress: true } if flight_only && !state.owed => return,
@@ -836,6 +842,43 @@ pub(crate) fn reached_by_wait(
     }
 }
 
+/// A driver can keep answering timeline waits from stale feedback after a reset.
+/// Check the queue only for a submitted value that has not moved for ten polls.
+/// A healthy queue may be waiting on an external signal indefinitely, so back off.
+#[derive(Default)]
+struct StallCheck {
+    target: Option<u64>,
+    remaining: u32,
+    interval: u32,
+}
+
+impl StallCheck {
+    fn lost_at(&mut self, core: &Core, target: u64) -> Option<(u64, bool)> {
+        if self.target != Some(target) {
+            self.target = Some(target);
+            self.interval = 10;
+            self.remaining = self.interval;
+        }
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.remaining != 0 {
+            return None;
+        }
+        // Never block the completion thread on another user of the queue.
+        let queue = core.queue.try_lock().ok()?;
+        self.interval = (self.interval * 2).min(300);
+        self.remaining = self.interval;
+        let call = core.submit_calls.enter();
+        let began = times::host_time();
+        // SAFETY: the queue is held. One empty batch touches no resources and signals
+        // no progress. With zero batches a driver can skip the queue altogether.
+        let result = unsafe {
+            core.device
+                .queue_submit2(*queue, &[vk::SubmitInfo2::default()], vk::Fence::null())
+        };
+        (result == Err(vk::Result::ERROR_DEVICE_LOST)).then(|| (began, call.met_free()))
+    }
+}
+
 /// The completion thread, until it is stopped.
 pub(crate) fn run(core: Arc<Core>) {
     let done = &core.done;
@@ -860,12 +903,16 @@ pub(crate) fn run(core: Arc<Core>) {
     // A value the counter read and the host wait then reported not reached: the next wait is for
     // it, so the thread sleeps until the wait agrees rather than reading the counter again.
     let mut behind: Option<u64> = None;
+    let mut stall = StallCheck::default();
+    let mut semaphores = Vec::new();
+    let mut values = Vec::new();
     let mut state = done.lock();
     loop {
         let mut retire = std::mem::take(&mut state.ended);
         let fired = std::mem::take(&mut state.fire);
         let mut fire: Vec<(Listener, u64)> = Vec::new();
         let mut newly_lost = None;
+        let mut external_changed = false;
         // The host time the thread saw this round's completions, which no GPU time of theirs
         // passes (`Calibration::place`).
         let mut seen_at = None;
@@ -962,25 +1009,34 @@ pub(crate) fn run(core: Arc<Core>) {
             }
             let mut index = 0;
             while index < state.watched.len() {
-                // Only a count a host wait confirmed is the event's (`EventInner::take_in`); a
-                // count read that none confirmed leaves the event watched, and the round's GPU
-                // wait below blocks on its next pending signal.
-                if state.watched[index].take_in(&mut fire) {
-                    index += 1;
-                } else {
-                    state.watched.swap_remove(index);
+                match state.watched[index].take_in(&mut fire) {
+                    Ok((watch, published)) => {
+                        external_changed |= published;
+                        if watch {
+                            index += 1;
+                        } else {
+                            state.watched.swap_remove(index);
+                        }
+                    }
+                    Err(loss) => {
+                        state.lose(&core, None);
+                        newly_lost = Some(loss);
+                        retire = retire.into_iter().map(Retiree::lost).collect();
+                        break;
+                    }
                 }
             }
         }
         for event in &fired {
-            event.observe(None, &mut fire);
+            let _ = event.observe(None, &mut fire);
         }
-        if newly_lost.is_some() || !retire.is_empty() || !fire.is_empty() {
+        if newly_lost.is_some() || !retire.is_empty() || !fire.is_empty() || external_changed {
             state.waiting = Waiting::Not;
             drop(state);
             // A round that fired events or found the device lost wakes held work whatever it
             // reached (`Work::completed`).
-            let reached = (newly_lost.is_none() && fire.is_empty()).then(|| done.completed());
+            let reached = (newly_lost.is_none() && fire.is_empty() && !external_changed)
+                .then(|| done.completed());
             if let Some(loss) = newly_lost {
                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                 done.enter(format!("the loss's fault report and work.lose ({loss:?})"));
@@ -991,7 +1047,11 @@ pub(crate) fn run(core: Arc<Core>) {
             // it ends, so held work waits for its end.
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             done.enter("work.completed".to_owned());
-            core.work.completed(reached);
+            if external_changed {
+                core.work.poke();
+            } else {
+                core.work.completed(reached);
+            }
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             done.enter("pool.retired".to_owned());
             core.pool.retired();
@@ -1131,6 +1191,34 @@ pub(crate) fn run(core: Arc<Core>) {
             break;
         }
         if state.lost || (state.flight.is_empty() && state.watched.is_empty()) {
+            #[cfg(not(test))]
+            if !state.lost && state.ended.is_empty() && state.fire.is_empty() && !state.stop {
+                done.notified.store(false, Ordering::Release);
+                drop(state);
+                let deadline = times::host_time().saturating_add(2_000);
+                loop {
+                    for _ in 0..16 {
+                        if done.notified.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    if done.notified.load(Ordering::Acquire) || times::host_time() >= deadline {
+                        break;
+                    }
+                }
+                state = done.lock();
+                if done.notified.swap(false, Ordering::AcqRel)
+                    || !state.flight.is_empty()
+                    || !state.watched.is_empty()
+                    || !state.ended.is_empty()
+                    || !state.fire.is_empty()
+                    || state.lost
+                    || state.stop
+                {
+                    continue;
+                }
+            }
             state.waiting = Waiting::Host;
             state = done
                 .changed
@@ -1139,8 +1227,8 @@ pub(crate) fn run(core: Arc<Core>) {
             state.waiting = Waiting::Not;
             continue;
         }
-        let mut semaphores = Vec::new();
-        let mut values = Vec::new();
+        semaphores.clear();
+        values.clear();
         let target = (state.flight.front()).map(|retiree| retiree.value.max(behind.unwrap_or(0)));
         if let Some(value) = target {
             semaphores.push(done.progress);
@@ -1166,10 +1254,30 @@ pub(crate) fn run(core: Arc<Core>) {
             .values(&values);
         // The wait's start, which a loss at it names: how long the failing wait was in the driver
         // (`LossTiming::call_nanos`), a read at the loss alone giving its end.
-        let began = times::host_time();
-        // SAFETY: every semaphore is a timeline semaphore of the device, live while the state
-        // holds its event or the core lives.
-        let result = unsafe { device.wait_semaphores(&wait, u64::MAX) };
+        let (began, result, call, met_free) = loop {
+            let began = times::host_time();
+            // SAFETY: the core or a watched event owns each timeline semaphore for the wait.
+            let result = unsafe { device.wait_semaphores(&wait, nanos(LOSS_POLL)) };
+            if result == Err(vk::Result::TIMEOUT) {
+                // A timeout proves neither progress nor loss. Keep the same wait set unless
+                // a host notification needs attention, even if its Vulkan signal failed.
+                let pending = done.lock();
+                if matches!(pending.waiting, Waiting::Gpu { .. }) && !pending.owed && !pending.lost
+                {
+                    drop(pending);
+                    if let Some((began, overlap)) = target.and_then(|v| stall.lost_at(&core, v)) {
+                        break (
+                            began,
+                            Err(vk::Result::ERROR_DEVICE_LOST),
+                            "vkQueueSubmit2",
+                            Some(overlap),
+                        );
+                    }
+                    continue;
+                }
+            }
+            break (began, result, "vkWaitSemaphores", None);
+        };
         // For the device tests: the wait fails as out of host memory once the driver's call
         // returned (`Core::fail_gpu_waits`).
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1190,13 +1298,10 @@ pub(crate) fn run(core: Arc<Core>) {
             Err(vk::Result::TIMEOUT) | Ok(()) => {}
             Err(result) => {
                 let nanos = times::host_time().saturating_sub(began);
-                let met_free = None;
                 state.lose(&core, Some(Timed { nanos, met_free }));
                 drop(state);
-                core.work.lose(fault::report(
-                    &core,
-                    DeviceLoss::of("vkWaitSemaphores")(result),
-                ));
+                core.work
+                    .lose(fault::report(&core, DeviceLoss::of(call)(result)));
                 state = done.lock();
             }
         }
@@ -1212,19 +1317,47 @@ fn nanos(duration: Duration) -> u64 {
 }
 
 impl Core {
-    /// Waits, up to `deadline`, for the batch of progress `value` and every one before it. True
-    /// once they completed, or the device is lost and runs nothing more; false at the deadline.
+    /// Waits up to `deadline` for progress through `value`. Only a successful wait
+    /// confirms progress. Report a driver loss to all waiters and keep transient
+    /// failures within the caller's original budget.
     pub(crate) fn wait_progress(&self, value: u64, deadline: Option<Instant>) -> bool {
         let semaphores = [self.done.progress];
         let values = [value];
         let wait = vk::SemaphoreWaitInfo::default()
             .semaphores(&semaphores)
             .values(&values);
-        let nanos = deadline.map_or(u64::MAX, |deadline| {
-            nanos(deadline.saturating_duration_since(Instant::now()))
-        });
-        // SAFETY: the progress semaphore is the device's.
-        let result = unsafe { self.device.wait_semaphores(&wait, nanos) };
-        result != Err(vk::Result::TIMEOUT)
+        let remaining = || {
+            deadline.map_or(LOSS_POLL, |end| {
+                end.saturating_duration_since(Instant::now()).min(LOSS_POLL)
+            })
+        };
+        loop {
+            // Even a zero deadline gets one nonblocking check.
+            let timeout = nanos(remaining());
+            // SAFETY: the progress semaphore is the device's.
+            let result = wait_call(self, || unsafe {
+                self.device.wait_semaphores(&wait, timeout)
+            });
+            match result {
+                Ok(()) => return true,
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    let loss = DeviceLoss::of("vkWaitSemaphores")(vk::Result::ERROR_DEVICE_LOST);
+                    lose(self, fault::report(self, loss), None);
+                    return false;
+                }
+                Err(error) => {
+                    let left = remaining();
+                    if left.is_zero() || self.work.lock().lost() {
+                        return false;
+                    }
+                    if error != vk::Result::TIMEOUT {
+                        std::thread::sleep(left);
+                        if remaining().is_zero() {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
     }
 }

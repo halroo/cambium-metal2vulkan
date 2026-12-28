@@ -230,6 +230,10 @@ fn reset_resources(plan: &Plan, word: u64, records: &[u8]) -> Resources {
 /// [`guest`]`(i)`, or nil (address 0, no bytes) where it is `None`, then the records at
 /// [`RECORDS`] and the zero range.
 fn thread_resources(plan: &Plan, slots: &[Option<Vec<u8>>], records: &[u8]) -> Resources {
+    grid_resources(plan, slots, records, 1)
+}
+
+fn grid_resources(plan: &Plan, slots: &[Option<Vec<u8>>], records: &[u8], width: u32) -> Resources {
     let address = |i: usize| slots[i].as_ref().map_or(0, |_| guest(i));
     let len = |i: usize| slots[i].as_ref().map_or(0, Vec::len);
     let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
@@ -240,8 +244,8 @@ fn thread_resources(plan: &Plan, slots: &[Option<Vec<u8>>], records: &[u8]) -> R
         let at = offset as usize;
         let bytes = match f.field {
             PushField::SlotBindOffset(_) | PushField::TailWord => vec![0; f.size as usize],
-            // One thread: the first threadgroup, a threadgroup of 1, a grid of 1.
-            PushField::DispatchRegion => [0u32, 0, 0, 0, 1, 1, 1, 0]
+            // One thread per threadgroup in a grid of the given width.
+            PushField::DispatchRegion => [0u32, 0, 0, 0, width, 1, 1, 0]
                 .iter()
                 .flat_map(|w| w.to_le_bytes())
                 .collect(),
@@ -250,6 +254,7 @@ fn thread_resources(plan: &Plan, slots: &[Option<Vec<u8>>], records: &[u8]) -> R
             }
             PushField::SlotBounds(s) => bounds_word(len(s.index as usize), 0).to_vec(),
             PushField::ZeroAddress => ZERO.to_le_bytes().to_vec(),
+            PushField::ReplayRegionAddress => RECORDS.to_le_bytes().to_vec(),
             other => panic!("unexpected push field {other:?}"),
         };
         push[at..at + bytes.len()].copy_from_slice(&bytes);
@@ -397,5 +402,140 @@ fn a_kernels_command_that_names_a_nil_buffer_writes_the_nil_buffers_address() {
         ];
         let want = [slot_word(NIL), slot_word(guest(4)), NIL, 0, NIL];
         assert_eq!(written, want, "{stem}: the nil buffers' addresses");
+    }
+}
+
+/// An encoder writes the grid and threadgroup sizes of concurrent dispatches to device
+/// memory. Its fifth command resets an old dispatch. Extra invocations cannot reach the
+/// canary past the capacity, and a nil command buffer has no storage at all.
+#[test]
+fn inherited_dispatches_and_resets_write_only_their_own_records() {
+    let Some(bc) = assemble("icb_inherited_dispatches") else {
+        return;
+    };
+    // Exercise the other AIR dispatch intrinsic with nonuniform dimensions too.
+    let source = std::fs::read_to_string(engine_dir().join("icb_inherited_dispatches.ll"))
+        .expect("the assembled fixture");
+    let exact = source
+        .replace(
+            "concurrent_dispatch_threadgroups_compute_command",
+            "concurrent_dispatch_threads_compute_command",
+        )
+        .replace("<i32 poison, i32 1, i32 1>", "<i32 poison, i32 5, i32 7>")
+        .replace("<i32 64, i32 1, i32 1>", "<i32 8, i32 2, i32 3>");
+    let threads = crate::pipeline::testing::llvm_assemble_text(&exact).expect("the threads form");
+    for (code, dims) in [(&bc, [1, 1, 64, 1, 1, 0]), (&threads, [5, 7, 8, 2, 3, 1])] {
+        check_dispatch_records(code, dims);
+    }
+}
+
+fn check_dispatch_records(bc: &[u8], [y, z, lx, ly, lz, exact]: [u32; 6]) {
+    use crate::pipeline::IndirectDispatchLayout as Dispatches;
+    let mut records = vec![0xa5u8; Dispatches::command(8) as usize];
+    records[..32].copy_from_slice(&Dispatches::header(6));
+    let mut expected = records.clone();
+    for i in 0..6u32 {
+        let start = 32 + i as usize * 32;
+        let words = if i == 4 {
+            [0u32; 8]
+        } else {
+            [1 + i % 4, y, z, lx, ly, lz, exact, 0]
+        };
+        for (dst, word) in expected[start..start + 32]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(words)
+        {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    for stem in PROFILES {
+        let p = profile(stem).unwrap_or_else(|e| panic!("{e}"));
+        let entry = "cid_encode";
+        let a = compile(bc, entry, &p).unwrap_or_else(|e| panic!("{stem}: {entry}: {e:?}"));
+        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: {entry}: {e}"));
+        let (plan, module) =
+            typed_module(bc, entry, &p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        let config = Config {
+            workgroups: [8, 1, 1],
+            ..Config::default()
+        };
+        let layout = Records::new(6, 1).expect("draw layout");
+        let mut draws = vec![0xa5; layout.bytes(8) as usize];
+        draws[..32].copy_from_slice(&layout.header(8, ZERO, NIL));
+        for (word, before, want) in [
+            (RECORDS, &records, &expected),
+            (0, &records, &records),
+            (RECORDS, &draws, &draws),
+        ] {
+            let slots = [Some(word.to_le_bytes().to_vec())];
+            let resources = grid_resources(&plan, &slots, before, 8);
+            let out = run(&module, &config, resources).unwrap_or_else(|e| panic!("{stem}: {e}"));
+            assert_eq!(&out.buffers[1], want, "{stem}: word {word:#x}");
+        }
+    }
+}
+
+/// One physical workgroup width runs a succession of different logical partitions.
+/// The last group's live threads alone contribute to its reduction and shared array.
+/// Out-of-grid stores would overwrite the poison past the logical grid.
+#[test]
+fn indirect_threadgroups_preserve_simd_lanes_and_barriers() {
+    use super::engine_partial_threadgroups::{assemble_text, neighbour};
+    use crate::lower::dispatch::{nonuniform_region_bytes, region_bytes};
+    use crate::pipeline::testing::{compile_with, typed_module_with};
+    use crate::pipeline::LoweringInputs;
+    let Some(bc) = assemble_text("indirect-neighbour", &neighbour(true)) else {
+        return;
+    };
+    let mut inputs = LoweringInputs::new();
+    inputs.indirect_threadgroups = true;
+    for stem in ["lavapipe", "intel-irisxe-anv", "moltenvk-m3"] {
+        let p = profile(stem).unwrap_or_else(|e| panic!("{e}"));
+        let a =
+            compile_with(&bc, "neighbour", &p, &inputs).unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let (plan, module) = typed_module_with(&bc, "neighbour", &p, &inputs)
+            .unwrap_or_else(|e| panic!("{stem}: {e:?}"));
+        for (width, total) in [(7u32, 21u32), (37, 83), (64, 101), (1, 3)] {
+            let threads = [total, 1, 1];
+            let local = [width, 1, 1];
+            let region = if total.is_multiple_of(width) {
+                region_bytes([0; 3], threads, local)
+            } else {
+                nonuniform_region_bytes([0; 3], threads, local)
+            }
+            .unwrap();
+            let config = Config {
+                workgroups: [total.div_ceil(width), 1, 1],
+                ..Config::default()
+            };
+            let mut expected = vec![0xa5; 4 * 192];
+            let mut resources = grid_resources(&plan, &[Some(expected.clone())], &region, total);
+            resources.spec = crate::pipeline::threadgroup_constants([64, 1, 1])
+                .into_iter()
+                .collect();
+            for pos in 0..total {
+                let t = pos % width;
+                let n = width.min(total - (pos - t));
+                let next = (t + 1) % n;
+                let start = t / 32 * 32;
+                let sum = (start..n.min(start + 32)).sum::<u32>();
+                let value = (n << 24) | ((3 * next + 1) << 12) | sum;
+                let at = 4 * pos as usize;
+                expected[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let out = run(&module, &config, resources).unwrap_or_else(|e| panic!("{stem}: {e}"));
+            for (i, (got, want)) in out.buffers[0]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(expected.as_chunks::<4>().0)
+                .enumerate()
+            {
+                assert_eq!(got, want, "{stem}: {width} x {total} at {i}");
+            }
+        }
     }
 }

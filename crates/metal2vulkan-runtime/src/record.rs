@@ -134,13 +134,16 @@ pub(crate) fn fails(left: &std::sync::atomic::AtomicU32) -> bool {
 pub(crate) enum Reach {
     /// Within a segment: the dispatches after it after the dispatches before it, their shader
     /// reads and writes seeing the earlier shader writes, and where `indirect` (the dispatch that
-    /// follows it reads its arguments from a buffer), their indirect argument reads too. The
-    /// other commands a segment records that read or write memory, blit copies and render
-    /// passes, order themselves against every command before and after them with barriers of
-    /// their own, a pass's after it owed where it moves no attachment and recorded as
-    /// [`Reach::Commands`] whatever reach pays it (`Building::owe_pass`), so it orders the
-    /// segment's commands as [`Reach::Commands`] would.
+    /// follows it reads its arguments from a buffer), their indirect argument reads too.
     Dispatches { indirect: bool },
+    /// Within a segment when no image was written since the last barrier: orders compute shader
+    /// buffer accesses without invalidating the read-only sampler texture cache (`SHADER_SAMPLED_READ`).
+    BufferDispatches {
+        indirect: bool,
+        wrote: bool,
+        reads_written: bool,
+        uniform_read: bool,
+    },
     /// Every later command, in this submission and every later one on the queue.
     Commands,
     /// Every later command, and the host once it has waited for the work.
@@ -151,7 +154,7 @@ impl Reach {
     /// Whether the barrier orders indirect argument reads after the writes before it.
     pub(crate) fn reaches_indirect(self) -> bool {
         match self {
-            Reach::Dispatches { indirect } => indirect,
+            Reach::Dispatches { indirect } | Reach::BufferDispatches { indirect, .. } => indirect,
             Reach::Commands | Reach::Host => true,
         }
     }
@@ -186,6 +189,43 @@ pub(crate) fn memory_barrier(reach: Reach) -> vk::MemoryBarrier2<'static> {
                 | vk::AccessFlags2::SHADER_WRITE
                 | vk::AccessFlags2::INDIRECT_COMMAND_READ,
         ),
+        Reach::BufferDispatches {
+            indirect,
+            wrote,
+            reads_written,
+            uniform_read,
+        } => {
+            let needs_visibility = wrote && (reads_written || indirect);
+            let src_access = if needs_visibility {
+                vk::AccessFlags2::SHADER_STORAGE_WRITE
+            } else {
+                vk::AccessFlags2::empty()
+            };
+            let mut dst_stages = vk::PipelineStageFlags2::COMPUTE_SHADER;
+            let mut dst_access = if needs_visibility {
+                vk::AccessFlags2::SHADER_STORAGE_WRITE
+            } else {
+                vk::AccessFlags2::empty()
+            };
+            if wrote && reads_written {
+                dst_access |= vk::AccessFlags2::SHADER_STORAGE_READ;
+                if uniform_read {
+                    dst_access |= vk::AccessFlags2::UNIFORM_READ;
+                }
+            }
+            if indirect {
+                dst_stages |= vk::PipelineStageFlags2::DRAW_INDIRECT;
+                if wrote {
+                    dst_access |= vk::AccessFlags2::INDIRECT_COMMAND_READ;
+                }
+            }
+            (
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                src_access,
+                dst_stages,
+                dst_access,
+            )
+        }
         Reach::Commands => (
             vk::PipelineStageFlags2::ALL_COMMANDS,
             vk::AccessFlags2::MEMORY_WRITE,
@@ -341,7 +381,10 @@ impl Recorders {
             false => recorder.hazards = Hazards::default(),
         }
         let mut idle = lock(&self.idle);
-        if reset.is_err() || idle.warm.len() + idle.cold.len() >= IDLE_MAX {
+        if reset.is_err()
+            || idle.warm.len() + idle.cold.len() >= IDLE_MAX
+            || recorder.buffers.len() > 8
+        {
             drop(idle);
             core.reaper
                 .give(Job::Free(Free::CommandPool(recorder.pool)));

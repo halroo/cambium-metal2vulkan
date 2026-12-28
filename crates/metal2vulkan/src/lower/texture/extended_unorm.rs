@@ -14,8 +14,8 @@
 //! value as below, and selects the mapped lane where the word names one of these formats and the
 //! lane holds a channel's code ([`decoded`]). The site adds no block: its arithmetic runs on every
 //! texture, and the word's test, the lanes' flags and each lane's constants (the binding's
-//! decode) are made once per texture slot in the function's first block, a heap element's at its
-//! site:
+//! decode) are made at a use of the slot and shared where they dominate later uses. A heap
+//! element's decode is local to the site:
 //!
 //! - **The code space.** `w = u · m`, where `m` is the field's maximum over the code's step:
 //!   `1023` for `BGR10_XR`'s 10-bit field, `65535 / 64` for `BGRA10_XR`'s 16-bit field, whose
@@ -106,7 +106,8 @@ const _: () = {
 /// The estimated words the decode adds at a site: the code space, a filter's decorated difference
 /// or a texel's nudge and floor, the clamp, the value's two products and decorated sum, and the
 /// selection; a heap element's site adds its decode, with its handle's `RGB10A8_2P_XR10` test and
-/// that format's bits ([`planes_bits`]; about 26 words), a slot's binding its decode once.
+/// that format's bits ([`planes_bits`]; about 26 words). The estimate excludes the slot decode,
+/// which sites can share within a block.
 pub(crate) const ARM_WORDS: u32 = 74;
 
 /// The bound of a lane that is not alpha's: past every value of the code space (`[0, 1024)`, a
@@ -160,9 +161,8 @@ pub(crate) enum Word {
     Heap(SValue),
 }
 
-/// A binding's decode, which every site of its lanes and source shares: made once per texture
-/// slot from its word, in the function's first block ([`EmitCx::extended_decode`]), and at the
-/// site for a heap element, whose handle is the site's.
+/// A binding's decode, keyed by slot, lanes and source ([`EmitCx::extended_decode`]). A heap
+/// element uses the site's own handle.
 #[derive(Clone, Debug)]
 struct Decode {
     /// Each lane the decode maps (`bool`s): a channel's code (module docs) of a texture whose
@@ -380,6 +380,14 @@ fn heap_test(fb: &mut FunctionBuilder<'_>, h: SValue) -> BResult<Tested> {
     })
 }
 
+/// Whether the kernel is specialized for ordinary direct texture slots.
+pub(super) fn plain_slots(fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
+    let ty = fb.module().ty(SType::Bool)?;
+    let key = crate::pipeline::sym::SpecKey::NoExtendedRangeSlots;
+    let c = fb.module().spec(key, ty, ConstBits(0))?;
+    fb.module().const_value(c)
+}
+
 /// The value of `x`, the device's `f32` value (a scalar or vector) of a `float` sampled image's
 /// texel or filter at a site whose texture's word is `word`: Metal's value where the word names
 /// a format held as UNORM codes (module docs), else `x`. Where `in_range` is given (a read the
@@ -388,8 +396,8 @@ fn heap_test(fb: &mut FunctionBuilder<'_>, h: SValue) -> BResult<Tested> {
 ///
 /// Straight-line: the site computes the mapped value of every lane and selects it where the
 /// binding's decode maps the lane (`Decode::mapped`), so it adds no block, branch or phi. A
-/// slot's decode is made once per binding in the function's first block
-/// ([`EmitCx::extended_decode`]); a heap element's at the site, from its handle.
+/// slot reuses a dominating decode where available ([`EmitCx::extended_decode`]). A heap
+/// element takes its decode from its handle.
 pub(crate) fn decoded(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -405,6 +413,16 @@ pub(crate) fn decoded(
             let key = (index, lanes.key(source), n, count);
             let parts = cx.extended_decode(fb, key, |cx, fb| {
                 let w = super::identity_word(cx, fb, index)?;
+                // A zero word names no XR format. Make the whole decode dead at
+                // specialization, without branching around a sample or changing a heap handle.
+                let w = if cx.plan.stage == crate::pipeline::sym::Stage::Kernel {
+                    let plain = plain_slots(fb)?;
+                    let u = u32_ty(fb)?;
+                    let zero = scalar(fb, u, 0)?;
+                    fb.select(plain, zero, w)?
+                } else {
+                    w
+                };
                 let tested = slot_test(fb, w)?;
                 Ok(decode(fb, tested, (lanes, source), n)?.parts())
             })?;

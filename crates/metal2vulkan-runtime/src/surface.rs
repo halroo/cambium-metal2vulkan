@@ -547,7 +547,10 @@ impl Query<'_> {
         };
         let (linear, optimal) = (three.linear_tiling_features, three.optimal_tiling_features);
         let modifier = (self.modifiers(format).iter())
-            .find(|entry| entry.drm_format_modifier == MOD_LINEAR)
+            .find(|entry| {
+                entry.drm_format_modifier == MOD_LINEAR
+                    && entry.drm_format_modifier_plane_count == 1
+            })
             .map_or(vk::FormatFeatureFlags2::empty(), |entry| {
                 entry.drm_format_modifier_tiling_features
             });
@@ -763,8 +766,9 @@ pub(crate) fn mod_linear_features(
 ) -> Option<vk::FormatFeatureFlags2> {
     let query = Query::new(core, ExportHandle::DmaBuf);
     (query.modifiers(format).into_iter())
-        .find(|entry| entry.drm_format_modifier == MOD_LINEAR)
-        .filter(|entry| entry.drm_format_modifier_plane_count == 1)
+        .find(|entry| {
+            entry.drm_format_modifier == MOD_LINEAR && entry.drm_format_modifier_plane_count == 1
+        })
         .map(|entry| entry.drm_format_modifier_tiling_features)
 }
 

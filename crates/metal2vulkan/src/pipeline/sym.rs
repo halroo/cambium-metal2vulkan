@@ -421,6 +421,10 @@ pub enum SpecKey {
     /// of a `sample` or `read` slot) or storage one (a `write` or `read_write` slot, or a storage
     /// handle) at the texture's index, at texel `y * pitch + x`.
     TextureRows { stage: Stage },
+    /// True only when no direct kernel texture slot carries an extended-range UNORM
+    /// format (raw values 550 through 554). Defaults to false for arbitrary bindings.
+    /// Textures reached through handles still test their own formats.
+    NoExtendedRangeSlots,
 }
 
 impl SpecKey {
@@ -489,8 +493,9 @@ pub enum PushField {
     /// part's first ([`PushField::IndirectBase`]), which a vertex function compiled under
     /// `LoweringInputs::indirect_range` adds to it and tests against its
     /// [`PushField::IndirectRange`]: the sequence index an execution's `SEQUENCE_INDEX` token
-    /// pushes there, 0 for a direct draw. Placed beside the addresses, so the vertex window always
-    /// holds it.
+    /// pushes there, 0 for a direct draw. For inherited triangles use
+    /// [`super::IndirectDrawLayout::INHERITED_SEQUENCE`], with the range field pointing to
+    /// [`super::IndirectDrawLayout::inherited_parameters`].
     IndirectSequence,
     /// The first command (`u32`) of the part of an indirect command buffer's execution that the
     /// draw is: a consumer may run an execution's commands as several parts, each counting its
@@ -743,6 +748,19 @@ pub enum PushField {
     /// it zero with the stage's other fields, so the test never holds. No placement lists it
     /// among its fields: it is the push-block member at `PushPlacement::tail_word`.
     TailWord,
+    /// A vertex stage's selector (`u32`) for the low word of `SlotGuestBase(slot)`.
+    /// Zero reads both words as usual. One reads the low word from Vulkan's
+    /// `BaseInstance` and the high word from the push block. Only a direct draw
+    /// with no instance inputs can opt in. Indirect commands must leave it zero.
+    DrawBufferWord(SlotRef),
+    /// A vertex stage's byte stride for the low word of `SlotGuestBase(slot)`.
+    /// Zero reads the full push address. Otherwise the low word is Vulkan's
+    /// `InstanceIndex` times this stride. The high word stays in the push block.
+    /// Only direct draws with no instance inputs can opt in.
+    DrawBufferStride(SlotRef),
+    /// The bound 2D view's width and height at its level zero (`uvec2`), both zero
+    /// for nil, under `LoweringInputs::texture_extents`. Kernel slots only.
+    TextureExtent(SlotRef),
 }
 
 /// The offset past `PushField::ZeroAddress` of the device's fence word: one `u32`, at a multiple of

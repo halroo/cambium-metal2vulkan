@@ -9,7 +9,7 @@ use crate::complete::Completion;
 use crate::counters::{Metric, Stage, Tally};
 use crate::device::{lock, Core, Device};
 use crate::error::{Error, Refusal};
-use crate::event::{Event, EventInner};
+use crate::event::{Event, EventInner, EventSignalVisibility};
 use crate::fault::{Binds, DeviceFault};
 use crate::fence::Fences;
 use crate::handed::{HandedList, Noted, Taken};
@@ -18,7 +18,7 @@ use crate::kept::{Handle, Lent, Objects, Uncounted};
 use crate::memory::{Block, BlockId};
 use crate::over::{self, Overs, Reached};
 use crate::pipeline::{Compiled, ComputePipelineState, Listed, PUSH_STAGES};
-use crate::queue::QueueInner;
+use crate::queue::{LogicalPartEnd, LogicalParts, QueueInner};
 use crate::record::{self, Reach, Recorder};
 use crate::render::RenderPipelineState;
 use crate::ring::{Placed, Reserved, Writes};
@@ -117,6 +117,8 @@ pub enum CommandBufferError {
     /// answers `Ok` and records nothing; and a render pass that resolves into one, which runs.
     /// The rest of the command buffer runs, where Metal documents nothing of what a failed
     /// command buffer ran.
+    /// Also reported when an executed compute indirect command has an invalid group size
+    /// or a grid that cannot be represented by a Vulkan indirect dispatch.
     InvalidResource,
     /// `MTLCommandBufferErrorOutOfMemory`: the `vkQueueSubmit2` of a part of its submission
     /// answered out of host or device memory twice, the second time after a wait for the work
@@ -298,6 +300,7 @@ impl Owed {
 /// What a command buffer records until its commit; an open encoder holds it.
 pub(crate) struct Building {
     pub(crate) device: Device,
+    pub(crate) trace_work: [u64; 3],
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) buffer_lends: usize,
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -491,10 +494,13 @@ pub(crate) struct Gpu {
     /// boxed from its make. `None` where the type is host-coherent: one pointer, as each hand-off
     /// moves the command buffer by value.
     pub(crate) coherence: Option<Box<coherence::Recorded>>,
+    pub(crate) mirrors: Option<Box<HostMirrors>>,
     /// A command used a texture of `Memoryless` storage as plain Metal fails the command buffer
     /// for, and recorded nothing: it retires with [`CommandBufferError::InvalidResource`]
     /// ([`Building::invalid_resource`]).
     pub(crate) invalid_resource: bool,
+    /// Compute ICB batches whose GPU fault word is checked once at retirement.
+    pub(crate) dispatch_batches: Vec<Reserved>,
     /// The first of its commands that may reach a resource past what it keeps
     /// ([`Building::reaches_unbound`]); None where every command reaches only what it keeps.
     pub(crate) unbound: Option<Unbound>,
@@ -517,6 +523,13 @@ pub(crate) enum Unbound {
     /// An execution of an indirect command buffer's commands: its records name buffers by address
     /// and states the runtime resolves, which no encoder call named.
     IndirectCommands,
+}
+
+/// Mirrored backing reached by one command buffer, if its platform supplies any.
+pub(crate) struct HostMirrors {
+    pub(crate) acquired: u64,
+    pub(crate) refresh: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) writes: Option<EventSignalVisibility>,
 }
 
 /// Whether `segments` hold nothing for the GPU: no commands, wait or signal ([`Gpu::is_empty`]).
@@ -552,6 +565,8 @@ pub(crate) struct Segment {
     pub(crate) command: Option<vk::CommandBuffer>,
     /// At most one per event, the highest value.
     pub(crate) signals: Vec<(Arc<EventInner>, u64)>,
+    /// Host backing sync for external event publication at this segment's retirement.
+    pub(crate) signal_visibility: Option<EventSignalVisibility>,
     /// The consumer's binary semaphores it signals after its commands: of the last segment of a
     /// command buffer that presents drawables ([`CommandBuffer::present_drawable`]).
     pub(crate) binary: Vec<vk::Semaphore>,
@@ -601,6 +616,7 @@ pub(crate) struct Pending {
     pub(crate) handlers: Handlers,
     /// It took a pair of timestamp queries.
     pub(crate) timed: bool,
+    pub(crate) logical: Option<LogicalParts>,
     /// Its submission withdrew it (`submit::withdraw`): its segments were staged, but none of
     /// their commands went to the GPU.
     pub(crate) withdrawn: bool,
@@ -651,6 +667,7 @@ impl CommandBuffer {
                     scheduled_ran: false,
                     building: Some(Box::new(Building {
                         device,
+                        trace_work: [0; 3],
                         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                         buffer_lends: 0,
                         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -676,7 +693,9 @@ impl CommandBuffer {
                             sets: crate::bound::Sets::default(),
                             input_sets: crate::bound::Sets::default(),
                             coherence,
+                            mirrors: None,
                             invalid_resource: false,
+                            dispatch_batches: Vec::new(),
                             unbound: None,
                         },
                         handlers: Handlers {
@@ -712,6 +731,17 @@ impl CommandBuffer {
                 }),
                 changed: Condvar::new(),
             }),
+        }
+    }
+
+    /// Associates this recording, before any encoder opens, with a consumer queue, sequence and
+    /// command object for [`crate::display_trace`]. It has no Metal counterpart.
+    pub fn name_display_trace_work(&self, work: [u64; 3]) {
+        if !crate::display_trace::armed() {
+            return;
+        }
+        if let Some(building) = &mut self.state().building {
+            building.trace_work = work;
         }
     }
 
@@ -760,6 +790,48 @@ impl CommandBuffer {
         self.building(|building| {
             building.check(event)?;
             building.signal(event.inner(), value);
+            Ok(())
+        })
+    }
+
+    /// Encodes a signal and returns the visibility operation slot for its segment. The slot is
+    /// used for signals backed by an external timeline, before their external publication.
+    pub fn encode_external_signal_event(
+        &self,
+        event: &Event,
+        value: u64,
+    ) -> Result<EventSignalVisibility, Error> {
+        self.building(|building| {
+            building.check(event)?;
+            building.signal(event.inner(), value);
+            Ok(building
+                .last()
+                .signal_visibility
+                .get_or_insert_with(EventSignalVisibility::default)
+                .clone())
+        })
+    }
+
+    /// Queue waits the submit thread has accepted. Sample before refreshing mirrored CPU bytes.
+    pub fn external_wait_epoch(&self) -> u64 {
+        self.inner.queue.external_wait_epoch.load(Ordering::Acquire)
+    }
+
+    /// Supplies a host mirror refreshed again at GPU submission after an external wait, and
+    /// a shared writeback that follows this command buffer or an external signal ordered after it.
+    /// The operations may touch the backing alone and must not reenter the runtime.
+    pub fn synchronize_host_mirrors(
+        &self,
+        acquired: u64,
+        refresh: impl Fn() + Send + Sync + 'static,
+        writes: Option<EventSignalVisibility>,
+    ) -> Result<(), Error> {
+        self.building(|building| {
+            building.gpu.mirrors = Some(Box::new(HostMirrors {
+                acquired,
+                refresh: Arc::new(refresh),
+                writes,
+            }));
             Ok(())
         })
     }
@@ -993,6 +1065,25 @@ impl CommandBuffer {
     /// Err: [`Refusal::Committed`]; [`Refusal::InScheduledHandler`] in a scheduled handler;
     /// [`Error::Quiesced`]; [`Error::Vulkan`] where ending the last segment's commands fails.
     pub fn commit(&self) -> Result<(), Error> {
+        self.commit_with_parts(None)
+    }
+
+    /// No Metal counterpart: commits one member of a logical command buffer. Members must be
+    /// committed in order, consecutively on the token's queue, without separate enqueues. The
+    /// first member uses [`LogicalPartEnd::More`] and the final member seals the sequence with
+    /// [`LogicalPartEnd::Last`]. Sealed, ready continuations of admitted work can submit past the
+    /// room already taken by earlier members. Event waits and each member's completion are
+    /// handled as for [`Self::commit`].
+    ///
+    /// Err: [`Refusal::LogicalPart`] for invalid membership, or the errors of [`Self::commit`].
+    pub fn commit_part(&self, parts: &LogicalParts, end: LogicalPartEnd) -> Result<(), Error> {
+        self.commit_with_parts(Some((parts, end)))
+    }
+
+    fn commit_with_parts(
+        &self,
+        logical: Option<(&LogicalParts, LogicalPartEnd)>,
+    ) -> Result<(), Error> {
         not_in_scheduled_handler()?;
         // Out of its state until it is committed or sealed: an encoder call or a second commit
         // meanwhile is refused as one after the commit is.
@@ -1028,6 +1119,18 @@ impl CommandBuffer {
             drop(work);
             self.seal(building);
             return Err(Error::Quiesced);
+        }
+        if let Some((parts, end)) = logical {
+            let check = if self.state().status == CommandBufferStatus::NotEnqueued {
+                parts.check(&self.inner.queue, end)
+            } else {
+                Err(Error::Refused(Refusal::LogicalPart))
+            };
+            if let Err(error) = check {
+                drop(work);
+                self.seal(building);
+                return Err(error);
+            }
         }
         // With commands or none, it captures the ranges named and not yet taken of the Managed
         // buffers its encoders name, at its number in the commit order (`crate::capture`). A
@@ -1074,6 +1177,7 @@ impl CommandBuffer {
             gpu,
             handlers,
             timed: stamps.is_some(),
+            logical: logical.map(|(parts, _)| parts.clone()),
             withdrawn: false,
             committed: state.times.kernel_start,
         };
@@ -1093,13 +1197,16 @@ impl CommandBuffer {
         // Where it is the last handle, the device ends below, once no lock is held.
         let last = device.release();
         if work.lost() {
+            if let Some((parts, end)) = logical {
+                parts.accepted(work.take_place(&self.inner.queue), end);
+            }
             drop(work);
             let error = ended.unwrap_or(CommandBufferError::DeviceLost { in_flight: false });
             core.done
                 .end_all(&core, vec![(Arc::clone(&self.inner), pending, Some(error))]);
         } else {
             // One ended while enqueued retires behind its queue's work held or in flight.
-            work.commit(&self.inner, pending, ended);
+            work.commit(&self.inner, pending, ended, logical.map(|(_, end)| end));
             drop(work);
             core.work.wake();
         }
@@ -1423,6 +1530,24 @@ impl CommandBuffer {
 }
 
 impl Building {
+    /// Keeps a diagnostic readback until the same command buffer's ordinary GPU completion.
+    pub(crate) fn complete_display_capture(&mut self, capture: crate::display_capture::Capture) {
+        self.handlers.completed.push(Box::new(move |command| {
+            if command.status() == CommandBufferStatus::Completed {
+                capture.retire();
+            }
+        }));
+    }
+
+    /// The current recording handle for a diagnostic association, without opening a segment.
+    pub(crate) fn trace_command(&self) -> vk::CommandBuffer {
+        self.gpu
+            .segments
+            .last()
+            .and_then(|segment| segment.command)
+            .unwrap_or_default()
+    }
+
     /// Err: [`Refusal::OtherDevice`] for another device's event.
     fn check(&self, event: &Event) -> Result<(), Error> {
         if event.inner().is_of(self.device.core()) {
@@ -1553,6 +1678,9 @@ impl Building {
                 // The images commands wrote go back to their buffers first (`crate::over`).
                 let back = self.last().overs.end();
                 if !back.is_empty() {
+                    if crate::display_trace::active() {
+                        crate::display_trace::copies_work(self.trace_work, command, &back);
+                    }
                     // SAFETY: the command buffer records outside any render pass and keeps each
                     // texture, which holds its buffer, until it retires; each image is in its
                     // home layout between commands.
@@ -1949,8 +2077,8 @@ impl Building {
                     command,
                     vk::PipelineBindPoint::COMPUTE,
                     core.layout,
-                    1,
-                    &[core.arrays.set()],
+                    0,
+                    &[core.arrays.preset_set0(), core.arrays.set()],
                     &[],
                 );
             }
@@ -2170,9 +2298,9 @@ impl Building {
         core: &Core,
         command: vk::CommandBuffer,
         push: &[u8],
-    ) {
+    ) -> bool {
         if push.is_empty() {
-            return;
+            return false;
         }
         let range = self.pushed.draw_range(push);
         self.tally.count(match range {
@@ -2194,6 +2322,7 @@ impl Building {
                 start..start + bytes.len()
             });
         }
+        changed.is_some()
     }
 
     /// Counts one more of `metric`, added to the device's counters once the encoder ends.
@@ -2218,6 +2347,11 @@ impl Building {
     /// kept.
     pub(crate) fn reaches_unbound(&mut self, cause: Unbound) {
         self.gpu.unbound.get_or_insert(cause);
+    }
+
+    /// Keep a prepared compute batch for its completion check.
+    pub(crate) fn check_dispatch_batch(&mut self, batch: Reserved) {
+        self.gpu.dispatch_batches.push(batch);
     }
 
     /// Copies `bytes` into the parameter ring, returning their address.
@@ -2562,6 +2696,7 @@ impl Building {
         &mut self,
         reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
         whole: impl Fn(vk::Image) -> bool,
+        extent: [u32; 2],
     ) -> Result<(), Error> {
         if !self.copies_over() {
             return Ok(());
@@ -2569,7 +2704,7 @@ impl Building {
         if !self.last().signals.is_empty() {
             self.split()?;
         }
-        let copies = self.overs_owed(reached, false);
+        let copies = self.last().overs.before(reached, false, Some(extent));
         for copy in copies.into.iter().filter(|copy| whole(copy.image)) {
             self.tally.count(Metric::OverCopiesBeforeClears);
             self.tally
@@ -2591,7 +2726,7 @@ impl Building {
         if !self.copies_over() {
             return over::Copies::default();
         }
-        self.last().overs.before(reached, unbound)
+        self.last().overs.before(reached, unbound, None)
     }
 
     /// Whether a texture over a buffer in an image of its own that the current segment used has
@@ -2609,13 +2744,33 @@ impl Building {
             return Ok(());
         }
         let command = self.ordered_command()?;
-        let core = Arc::clone(self.device.core());
-        // SAFETY: the command buffer records outside any render pass and keeps each texture,
-        // which holds its buffer, until it retires; each image is in its home layout between
-        // commands.
-        let host = unsafe { over::record(&core.device, command, &copies, &core.counters) };
-        self.host_written |= host;
+        // SAFETY: a copy records outside any render pass, and its source or destination's
+        // layout between commands is the one the copy names.
+        unsafe { self.record_overs_in(command, &copies) };
         Ok(())
+    }
+
+    /// Records copies in an already open segment.
+    ///
+    /// # Safety
+    /// `command` records outside the rendering, each copy's image is in the layout it names,
+    /// and the segment keeps each resource the copies reach until completion.
+    pub(crate) unsafe fn record_overs_in(
+        &mut self,
+        command: vk::CommandBuffer,
+        copies: &over::Copies,
+    ) {
+        if copies.is_empty() {
+            return;
+        }
+        if crate::display_trace::active() {
+            crate::display_trace::copies_work(self.trace_work, command, &copies.back);
+            crate::display_trace::copies_work(self.trace_work, command, &copies.into);
+        }
+        let core = self.device.core();
+        // SAFETY: the caller's contract.
+        let host = unsafe { over::record(&core.device, command, copies, &core.counters) };
+        self.host_written |= host;
     }
 
     /// Before a command that reads or writes a Managed buffer's device copy: records the copies
@@ -2723,6 +2878,23 @@ impl Building {
             true => self.last().overs.after(reached, unbound),
             false => self.last().overs.untracked(),
         }
+    }
+
+    /// The pass starts using its attachment images, keeping them through its final store.
+    pub(crate) fn overs_begin_render<'a>(
+        &mut self,
+        reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
+        extent: [u32; 2],
+    ) {
+        match self.copies_over() {
+            true => self.last().overs.begin_render(reached, extent),
+            false => self.last().overs.untracked(),
+        }
+    }
+
+    /// The pass's final attachment stores precede subsequent uses of their backing bytes.
+    pub(crate) fn overs_finish_render(&mut self) {
+        self.last().overs.finish_render();
     }
 
     /// Keeps `state` until the command buffer retires, and lends it for a binding slot.
@@ -2860,9 +3032,22 @@ pub(crate) fn retire(
     } = completion;
     // A command that used a memoryless texture fails it, as plain Metal fails it, where nothing
     // else ended it.
-    let error = error.or(gpu
+    let mut error = error.or(gpu
         .invalid_resource
         .then_some(CommandBufferError::InvalidResource));
+    if error.is_none()
+        && gpu.dispatch_batches.iter().any(|batch| {
+            // SAFETY: the batch header was initialized before recording. Successful retirement
+            // follows the host barrier and completion, and `gpu` still owns its coherent ring.
+            unsafe {
+                batch.completed_word(u64::from(
+                    metal2vulkan::pipeline::DispatchExecution::FAULT_AT,
+                )) != 0
+            }
+        })
+    {
+        error = Some(CommandBufferError::InvalidResource);
+    }
     // Where its retirement begins, the step before its handlers (`Round::steps`): one clock read.
     let retiring = times::host_time();
     // Its own GPU run, by its timestamps, sets what its queue expects of the next
@@ -2875,10 +3060,27 @@ pub(crate) fn retire(
     // completed: its status, a wait for it, its handlers (`crate::coherence`). Settled while it
     // still keeps every block they lie in; what it held of Shared memory goes here, so a `None`
     // is tested once.
+    // A terminal mirror covers even the segments that never ran. Disarm all its clones
+    // before publishing the error, including on devices with coherent Shared memory.
+    let writes = gpu.mirrors.as_ref().and_then(|m| m.writes.as_ref());
+    if let (Some(_), Some(writes)) = (error, writes) {
+        writes.discard();
+    }
     let held = gpu.coherence;
     if let Some(held) = held {
         if let (Some(reach), Some(coherence)) = (&held.reach, &core.coherence) {
-            coherence.settle(core, coherence::Point::Retirement, &reach.written);
+            if let Some(writes) = writes {
+                if let Err(loss) =
+                    coherence.settle_checked(core, coherence::Point::Retirement, &reach.written)
+                {
+                    // Later signals must learn of the failure before these ranges disappear.
+                    writes.discard();
+                    error.get_or_insert(CommandBufferError::DeviceLost { in_flight: true });
+                    crate::complete::lose(core, crate::fault::report(core, loss), None);
+                }
+            } else {
+                coherence.settle(core, coherence::Point::Retirement, &reach.written);
+            }
             coherence.retired(reach);
         }
     }
@@ -2940,7 +3142,9 @@ pub(crate) fn retire(
         sets,
         input_sets,
         coherence: _,
+        mirrors: _,
         invalid_resource: _,
+        dispatch_batches: _,
         unbound: _,
     } = gpu;
     drop((

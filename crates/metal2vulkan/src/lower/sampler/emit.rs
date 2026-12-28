@@ -660,6 +660,29 @@ pub(super) fn sampled_parts(
             };
             Ok((parts, image, element.live))
         }
+        Source::SlotHeapSampler { sampler, key } => {
+            let Some(i) = cx
+                .plan
+                .families
+                .sampler
+                .slot_heap_identity
+                .get(&key)
+                .copied()
+            else {
+                return Err(cx.fail(format!(
+                    "slot heap sampler {key:?} has no identity sampling"
+                )));
+            };
+            let Some(g) = cx.decl.families.sampler.slot_heap_samplers.get(&key).copied() else {
+                return Err(cx.fail(format!("argument sampler array {key:?} is not declared")));
+            };
+            let img = slot_identity_image(cx, fb, key.texture, i.class)?;
+            let index = heap_sampler_field(cx, fb, sampler, EntryField::Element)?;
+            let base = fb.module().global_value(g)?;
+            let p = fb.access_chain_non_uniform(base, index)?;
+            let sampler = fb.load(p, MemAccess::default())?;
+            Ok((Parts { img, sampler }, i.combined(), None))
+        }
         // The heap element through the set-1 sampler array's element at the pushed index of the
         // candidate the handle names.
         Source::HeapArray {
@@ -1018,6 +1041,65 @@ pub(super) fn plane_and_gradients(
 /// a footprint by under `2^-111` texels on a texture of 16,384 (Metal's largest), which an `f32`
 /// footprint shows only below `2^-86` texels: a level of detail below -70 with or without it, even
 /// with Metal's largest `lodBias` (15.999), so both clamp to the same level and filter.
+/// Emits each runtime `(texture, sampler, lanes)` pair's pixel-coordinate scaling factor once in
+/// the function's entry hooks, skipping [`ImageQuery::SizeLod`] (`resinfo`) and reciprocal
+/// division behind a structured `if pixel { ... } else { 1.0 }` branch whenever the slot's word
+/// states normalized coordinates.
+pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+    let pairs: Vec<_> = cx
+        .plan
+        .families
+        .sampler
+        .pixel_pairs
+        .iter()
+        .map(|(&(texture, n, lanes), &key)| (texture, n, lanes, key))
+        .collect();
+    for (texture, n, lanes, key) in pairs {
+        let Some(id) = cx.plan.families.sampler.identity.get(&key).copied() else {
+            return Err(cx.fail(format!("combined binding {key:?} has no identity sampling")));
+        };
+        let image = id.combined();
+        let size_lanes = image.plane + u8::from(image.arrayed);
+        let pixel = pair_test(
+            cx,
+            fb,
+            (texture, n),
+            SamplerWord::PIXEL_COORDINATES,
+            PAIR_PIXEL,
+        )?;
+        let factor = pair_factor_if(cx, fb, key, pixel, (lanes, size_lanes))?;
+        cx.remember_pixel_pair_hook((texture, n, lanes, PAIR_FACTOR), factor);
+    }
+    Ok(())
+}
+
+/// Emits a pair's factor ([`pair_scaled`]) of `lanes` floats inside a structured `if pixel`
+/// branch so normalized runtime samplers (`pixel == false`) skip the texture load,
+/// `OpImageQuerySizeLod` (`resinfo`), and reciprocal division.
+fn pair_factor_if(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    key: super::BindingKey,
+    pixel: SValue,
+    (lanes, size_lanes): (u8, u8),
+) -> BResult<SValue> {
+    let one = f32_splat(fb, 1f32.to_bits(), lanes)?;
+    let query: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, cx| {
+        let (img, _) = identity_image(cx, fb, key)?;
+        let zero = fb.u32_const(0)?;
+        let zero = fb.module().const_value(zero)?;
+        let size = fb.query(ImageQuery::SizeLod(zero), img)?;
+        let inverse = scale(fb, one, size, lanes, size_lanes)?;
+        Ok(ArmEnd::FallThrough(vec![inverse]))
+    });
+    let unit: ArmFn<'_, EmitCx<'_>> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![one])));
+    let Merged(merged) = fb.if_(cx, pixel, query, Some(unit))?;
+    match merged[..] {
+        [factor] => Ok(factor),
+        _ => Err(cx.fail("a pixel sampler's factor without its merged value")),
+    }
+}
+
 fn pair_scaled(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -1035,13 +1117,14 @@ fn pair_scaled(
         PAIR_PIXEL,
     )?;
     let size_lanes = image.plane + u8::from(image.arrayed);
-    let factor = cx.pixel_pair(fb, (key.texture, n, lanes, PAIR_FACTOR), |cx, fb| {
-        let (img, _) = identity_image(cx, fb, key)?;
-        let zero = fb.u32_const(0)?;
-        let zero = fb.module().const_value(zero)?;
-        let size = fb.query(ImageQuery::SizeLod(zero), img)?;
-        pair_factor(fb, pixel, size, (lanes, size_lanes))
-    })?;
+    let factor = match cx.recall_pixel_pair(fb, (key.texture, n, lanes, PAIR_FACTOR)) {
+        Some(v) => v,
+        None => {
+            let v = pair_factor_if(cx, fb, key, pixel, (lanes, size_lanes))?;
+            cx.remember_pixel_pair(fb, (key.texture, n, lanes, PAIR_FACTOR), v);
+            v
+        }
+    };
     let centred = match s.position {
         PixelPosition::Scaled => None,
         PixelPosition::Texel => Some(pixel),
@@ -1064,8 +1147,10 @@ fn pair_scaled(
     Ok((coord, grad))
 }
 
-/// A pair's factor ([`pair_scaled`]) of `lanes` floats: `1 / N` of the level-0 size `size`
-/// (`size_lanes` components, the plane's first) where `bool` `pixel` holds, else 1.
+/// A pair's factor ([`pair_scaled`]) of `lanes` floats from a pre-queried level-0 `size`
+/// (`size_lanes` components, the plane's first), gated by a structured `if pixel` branch so the
+/// reciprocal division runs only when `bool` `pixel` holds.
+#[cfg(test)]
 pub(super) fn pair_factor(
     fb: &mut FunctionBuilder<'_>,
     pixel: SValue,
@@ -1073,8 +1158,13 @@ pub(super) fn pair_factor(
     (lanes, size_lanes): (u8, u8),
 ) -> BResult<SValue> {
     let one = f32_splat(fb, 1f32.to_bits(), lanes)?;
-    let inverse = scale(fb, one, size, lanes, size_lanes)?;
-    fb.select(pixel, inverse, one)
+    let query: ArmFn<'_, ()> = Box::new(move |fb, _| {
+        let inverse = scale(fb, one, size, lanes, size_lanes)?;
+        Ok(ArmEnd::FallThrough(vec![inverse]))
+    });
+    let unit: ArmFn<'_, ()> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![one])));
+    let Merged(merged) = fb.if_(&mut (), pixel, query, Some(unit))?;
+    Ok(merged[0])
 }
 
 /// `x` (`lanes` floats), placed at its texel's centre where `bool` `centred` is given and holds,
@@ -1170,23 +1260,32 @@ pub(super) fn identity_image(
     let Some(i) = cx.plan.families.sampler.identity.get(&key).copied() else {
         return Err(cx.fail(format!("combined binding {key:?} has no identity sampling")));
     };
+    let img = slot_identity_image(cx, fb, key.texture, i.class)?;
+    Ok((img, i))
+}
+
+fn slot_identity_image(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    texture: u32,
+    class: crate::pipeline::sym::ImageHandleClass,
+) -> BResult<SValue> {
     let slot = cx
         .plan
         .families
         .texture
         .slots
-        .get(&key.texture)
+        .get(&texture)
         .map(|s| s.slot);
-    let images = cx.decl.families.texture.heap.get(&i.class).copied();
+    let images = cx.decl.families.texture.heap.get(&class).copied();
     let (Some(slot), Some(images)) = (slot, images) else {
-        return Err(cx.fail(format!("combined binding {key:?} is not declared")));
+        return Err(cx.fail(format!("texture slot {texture} of {class:?} is not declared")));
     };
     let id = cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))?;
     let element = fb.composite_extract(id, &[0])?;
     let base = fb.module().global_value(images)?;
     let p = fb.access_chain(base, &[element])?;
-    let img = fb.load(p, MemAccess::default())?;
-    Ok((img, i))
+    fb.load(p, MemAccess::default())
 }
 
 /// Under the identity domains, sampler `sampler` in use `use_`: the element of the set-1 sampler
@@ -1794,7 +1893,10 @@ pub(super) fn word_pixel(s: &Sampling) -> Option<Pixel> {
                 ..
             },
         ) => Some(Pixel::Spec(n)),
-        (_, Source::HeapSampler { sampler, .. }) => Some(Pixel::Heap(sampler)),
+        (
+            _,
+            Source::HeapSampler { sampler, .. } | Source::SlotHeapSampler { sampler, .. },
+        ) => Some(Pixel::Heap(sampler)),
         _ => None,
     }
 }
@@ -1959,6 +2061,7 @@ fn extended_value(
     };
     let word = match s.source {
         Source::Combined(key) => Word::Slot(key.texture),
+        Source::SlotHeapSampler { key, .. } => Word::Slot(key.texture),
         Source::Heap { handle, .. }
         | Source::HeapSampler { handle, .. }
         | Source::HeapArray { handle, .. } => Word::Heap(cx.operand(fb, handle)?),

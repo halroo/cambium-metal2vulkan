@@ -31,7 +31,8 @@ use ash::vk;
 use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
 use metal2vulkan::metal::TextureUsage;
 use metal2vulkan::pipeline::{
-    grid_tile, nonuniform_region_bytes, region_bytes, Stage, DEEP_THREADGROUP, GRID_TILE_THREADS,
+    grid_tile, nonuniform_region_bytes, region_bytes, DispatchExecution as Execution, OwnKernel,
+    Stage, DEEP_THREADGROUP, GRID_TILE_THREADS,
 };
 use std::ops::BitOr;
 use std::sync::atomic::Ordering::Relaxed;
@@ -181,6 +182,12 @@ enum Grid<'a> {
     Direct(Direct),
     /// The arguments' buffer and offset.
     Indirect(&'a Buffer, u64),
+    /// A CPU range or all records intersected with a GPU range.
+    Commands {
+        buffer: &'a IndirectCommandBuffer,
+        range: std::ops::Range<u32>,
+        selection: Option<(&'a Buffer, u64)>,
+    },
 }
 
 /// The grid of a compute dispatch as Metal's dispatch call takes it, for
@@ -248,6 +255,8 @@ impl Direct {
 
 /// What one `vkCmdDispatch*` launches.
 enum Launch<'a> {
+    /// Arguments produced by the compute command preparation kernel.
+    Prepared(vk::Buffer, u64),
     /// Workgroups.
     Direct([u32; 3]),
     /// The arguments' buffer and offset.
@@ -288,9 +297,9 @@ pub struct ComputeCommandEncoder {
     /// The state set, and the objects of the argument tables below, borrowed from what the
     /// command buffer keeps (`crate::kept`).
     pipeline: Option<Lent<ComputePipelineState>>,
-    slots: Vec<Slot>,
+    slots: [Slot; BUFFER_SLOTS as usize],
     /// The texture argument table.
-    textures: Vec<Option<Lent<Texture>>>,
+    textures: [Option<Lent<Texture>>; TEXTURE_SLOTS as usize],
     /// The textures bound or declared that are over a buffer in an image of their own
     /// (`crate::over`).
     copied: u32,
@@ -298,7 +307,7 @@ pub struct ComputeCommandEncoder {
     /// dispatch whose kernel uses one fails its command buffer, as plain Metal's does.
     memoryless: u128,
     /// The sampler argument table.
-    samplers: Vec<Option<Lent<SamplerState>>>,
+    samplers: [Option<Lent<SamplerState>>; SAMPLER_SLOTS as usize],
     /// Threadgroup memory lengths by index, as set.
     threadgroup_lengths: Vec<(u32, u32)>,
     /// The imageblock size set ([`ComputeCommandEncoder::set_imageblock_size`]): 1 by 1 until a
@@ -372,6 +381,8 @@ struct DispatchFacts {
     /// it may reach one through a handle while one lives on the device, which each dispatch looks
     /// at again.
     chroma: Chroma,
+    /// At least one direct slot may need extended-range conversion.
+    xr: bool,
     /// The texture slots that take the rows of their textures (`crate::texture::TexelRows`), found
     /// with the alignments ([`ComputeCommandEncoder::rows_slots`]): the content that runs is
     /// lowered for them, and each pushes its texture's word.
@@ -387,6 +398,8 @@ struct DispatchFacts {
 pub(crate) enum Module {
     /// The state's whole module.
     Whole,
+    /// A logical threadgroup inside a workgroup of the pipeline's maximum size.
+    Commands,
     /// The whole module of a kernel that runs its grid in tiles, at `MultiRegion` 1.
     Tiles,
     /// An observing kernel's partial-threadgroups variant.
@@ -407,6 +420,7 @@ struct Last {
     local: [u32; 3],
     /// It is the module's words twin (`pipeline::Twins`).
     words: bool,
+    xr: bool,
     pipeline: vk::Pipeline,
 }
 
@@ -469,9 +483,12 @@ pub(crate) fn choose(form: &Form, direct: Option<Direct>, size: [u32; 3]) -> Cho
         direct: over(shape),
     };
     match form {
-        Form::Square if threads[2] == 1 => whole(SQUARE),
-        Form::Square => whole(image_tile(threads, size)),
-        Form::Tiled => {
+        Form::Square | Form::Tiled { images: true } if threads[2] == 1 => whole(SQUARE),
+        Form::Square | Form::Tiled { images: true } => whole(image_tile(threads, size)),
+        Form::Tiled { images: false } if threads[1] > 1 && threads[2] == 1 => {
+            whole(crate::pipeline::BUFFER_TILE_2D)
+        }
+        Form::Tiled { images: false } => {
             let tile = grid_tile(threads);
             Choice {
                 module: Module::Tiles,
@@ -560,11 +577,11 @@ impl CommandBuffer {
             building: Some(building),
             serial: dispatch_type == DispatchType::Serial,
             pipeline: None,
-            slots: vec![Slot::Empty; BUFFER_SLOTS as usize],
-            textures: vec![None; TEXTURE_SLOTS as usize],
+            slots: std::array::from_fn(|_| Slot::Empty),
+            textures: std::array::from_fn(|_| None),
             copied: 0,
             memoryless: 0,
-            samplers: vec![None; SAMPLER_SLOTS as usize],
+            samplers: std::array::from_fn(|_| None),
             threadgroup_lengths: Vec::new(),
             imageblock: [1, 1],
             declared: Vec::new(),
@@ -1277,6 +1294,86 @@ impl ComputeCommandEncoder {
         self.dispatch(Grid::Indirect(buffer, offset), threads_per_threadgroup)
     }
 
+    /// Execute the compute commands in `range`, inheriting this encoder's flagged pipeline and
+    /// bindings. The GPU derives the grid and the logical threadgroup shape of each command.
+    /// Commands of a batch are concurrent. An empty range records nothing.
+    ///
+    /// Err: [`Refusal::OtherDevice`], [`Refusal::CommandRange`], [`Refusal::DrawInCompute`],
+    /// [`Refusal::NoPipeline`], [`Gap::IndirectCommandBuffers`] for an unflagged state, or
+    /// the errors of [`Self::dispatch_threadgroups`]. A GPU grid outside the device's limits
+    /// fails the command buffer at completion.
+    pub fn execute_commands_in_buffer(
+        &mut self,
+        buffer: &IndirectCommandBuffer,
+        range: std::ops::Range<u32>,
+    ) -> Result<(), Error> {
+        self.execute_commands(buffer, range, None)
+    }
+
+    /// Execute a GPU-selected range of compute commands. At `offset`, `range_buffer` holds
+    /// two 32-bit words, the first command and count. Only commands within the ICB run.
+    ///
+    /// Err: as [`Self::execute_commands_in_buffer`], including [`Refusal::CommandRange`] for
+    /// an unaligned range or one whose eight bytes leave the buffer.
+    pub fn execute_commands_in_buffer_with_range(
+        &mut self,
+        buffer: &IndirectCommandBuffer,
+        range_buffer: &Buffer,
+        offset: u64,
+    ) -> Result<(), Error> {
+        if !range_buffer.is_of(&self.core) {
+            return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        if !offset.is_multiple_of(4)
+            || !range_buffer.gpu_address().is_multiple_of(4)
+            || offset
+                .checked_add(8)
+                .is_none_or(|end| end > range_buffer.length())
+        {
+            return Err(Error::Refused(Refusal::CommandRange));
+        }
+        self.execute_commands(buffer, 0..buffer.size(), Some((range_buffer, offset)))
+    }
+
+    fn execute_commands(
+        &mut self,
+        buffer: &IndirectCommandBuffer,
+        range: std::ops::Range<u32>,
+        selection: Option<(&Buffer, u64)>,
+    ) -> Result<(), Error> {
+        if !buffer.is_of(&self.core) {
+            return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        if buffer.draw_records().is_some() {
+            return Err(Error::Refused(Refusal::DrawInCompute));
+        }
+        if range.start > range.end || range.end > buffer.size() {
+            return Err(Error::Refused(Refusal::CommandRange));
+        }
+        if range.is_empty() {
+            return Ok(());
+        }
+        let Some(state) = &self.pipeline else {
+            return Err(Error::Refused(Refusal::NoPipeline));
+        };
+        let compiled = &state.inner.compiled;
+        compiled.command_kernel()?;
+        let width = compiled.whole.interface.max_total_threads;
+        let count = range.end - range.start;
+        self.dispatch(
+            Grid::Commands {
+                buffer,
+                range,
+                selection,
+            },
+            [width, 1, 1],
+        )?;
+        let building = recording(&mut self.building);
+        building.count(Metric::IndirectExecutions);
+        building.count_by(Metric::IndirectExecutionCommands, u64::from(count));
+        Ok(())
+    }
+
     /// `endEncoding`: an encoder that wrote anything owes one barrier, which the next command or
     /// the segment's end records.
     pub fn end_encoding(mut self) {
@@ -1394,17 +1491,24 @@ impl ComputeCommandEncoder {
                 // Its format's own answers, for the writes and reads declared without a format.
                 let formatless = interface.formatless.contains(&slot);
                 let unstored = match self.textures.get(slot as usize) {
-                    Some(Some(texture)) if stored => match texture.alias() {
-                        Some(alias) => {
-                            aliases.push((slot, alias.form));
-                            first =
-                                first.or(texture.storage_gap(true, false).map(|gap| (slot, gap)));
-                            None
+                    Some(Some(texture)) if stored => {
+                        let form = (texture.alias().map(|alias| alias.form)).or_else(|| {
+                            (formatless && read)
+                                .then(|| texture.declared_read_choice())
+                                .flatten()
+                        });
+                        match form {
+                            Some(form) => {
+                                aliases.push((slot, form));
+                                first = first.or(texture
+                                    .storage_gap(formatless && access.writes(), formatless && read)
+                                    .map(|gap| (slot, gap)));
+                                None
+                            }
+                            None => texture
+                                .storage_gap(formatless && access.writes(), formatless && read),
                         }
-                        None => {
-                            texture.storage_gap(formatless && access.writes(), formatless && read)
-                        }
-                    },
+                    }
                     _ => None,
                 };
                 if let Some(gap) = unstored {
@@ -1413,9 +1517,11 @@ impl ComputeCommandEncoder {
             }
             // The texture slots bound to a 4:2:2 texture, or to one held in two planes, which only
             // a content lowered for it reads as Metal's texels.
+            self.facts.xr = false;
             let (mut slots, mut planes) = (0u128, 0u128);
             for &(slot, _) in &interface.textures {
                 if let Some(Some(t)) = self.textures.get(slot as usize) {
+                    self.facts.xr |= t.extended_unorm();
                     slots |= u128::from(t.chroma_pairs()) << slot;
                     planes |= u128::from(t.two_plane()) << slot;
                 }
@@ -1573,27 +1679,42 @@ impl ComputeCommandEncoder {
         }
         // A private arena is sized and split by the dispatch's counts, which an indirect
         // dispatch's GPU reads alone (`crate::arena`).
-        if inner.whole.interface.private_arena.is_some() && matches!(grid, Grid::Indirect(..)) {
+        if inner.whole.interface.private_arena.is_some() && !matches!(grid, Grid::Direct(..)) {
             return Err(Error::Unsupported(Gap::IndirectPrivateArena));
         }
-        if let Grid::Indirect(buffer, _) = &grid {
+        if let Grid::Indirect(buffer, _)
+        | Grid::Commands {
+            selection: Some((buffer, _)),
+            ..
+        } = &grid
+        {
             recording(&mut self.building).keep(buffer);
         }
         let direct = match &grid {
             &Grid::Direct(direct) => Some(direct),
-            Grid::Indirect(..) => None,
+            Grid::Indirect(..) | Grid::Commands { .. } => None,
         };
         let set = Sizes {
             lengths: &self.threadgroup_lengths,
             imageblock: self.imageblock,
         };
-        let (choice, module, kernel) = decide(
-            inner,
-            direct,
-            size,
-            limits.max_shared_memory,
-            Need::Dispatch(state.descriptor()),
-        )?;
+        let (choice, module, kernel) = if matches!(grid, Grid::Commands { .. }) {
+            let choice = Choice {
+                module: Module::Commands,
+                local: size,
+                nominal: size,
+                direct: None,
+            };
+            (choice, Module::Commands, inner.command_kernel()?)
+        } else {
+            decide(
+                inner,
+                direct,
+                size,
+                limits.max_shared_memory,
+                Need::Dispatch(state.descriptor()),
+            )?
+        };
         let Choice {
             local,
             nominal,
@@ -1617,10 +1738,11 @@ impl ComputeCommandEncoder {
         if words {
             core.counters.ran_twin();
         }
+        let xr = kernel.interface.specializes_xr && self.facts.xr;
         let vk_pipeline = match self.last {
             Some(last)
-                if (last.content, last.module, last.local, last.words)
-                    == (inner.id, module, local, words) =>
+                if (last.content, last.module, last.local, last.words, last.xr)
+                    == (inner.id, module, local, words, xr) =>
             {
                 last.pipeline
             }
@@ -1631,7 +1753,8 @@ impl ComputeCommandEncoder {
                     local,
                     (inner.static_length(), limits.max_shared_memory),
                 )?;
-                let variant = inner.dispatch_key(module, local, lengths);
+                let mut variant = inner.dispatch_key(module, local, lengths);
+                variant.xr = xr;
                 // A variant past the kernel's cells is held by the command buffer from its first
                 // dispatch, so no make evicts it while the command buffer is not retired.
                 let site = inner.first_use(variant);
@@ -1645,6 +1768,7 @@ impl ComputeCommandEncoder {
             module,
             local,
             words,
+            xr,
             pipeline: vk_pipeline,
         });
         let interface = &kernel.interface;
@@ -1687,10 +1811,15 @@ impl ComputeCommandEncoder {
             declared: &self.declared,
             rows: self.facts.rows,
             indirect: match grid {
-                Grid::Indirect(buffer, _) => {
-                    Some(([buffer.id(), buffer.tracked_id()], buffer.span()))
-                }
-                Grid::Direct(_) => None,
+                Grid::Indirect(buffer, _)
+                | Grid::Commands {
+                    selection: Some((buffer, _)),
+                    ..
+                } => Some(([buffer.id(), buffer.tracked_id()], buffer.span())),
+                Grid::Direct(_)
+                | Grid::Commands {
+                    selection: None, ..
+                } => None,
             },
         };
         let wrote = {
@@ -1761,7 +1890,20 @@ impl ComputeCommandEncoder {
                     }
                 }
             }
-            let wrote = building.dispatch_hazards(self.serial, interface, &accesses)?;
+            let wrote = building.dispatch_hazards(self.serial, words, interface, &accesses)?;
+            if interface.writes_unbound
+                && interface.unbound_storage
+                && over::diagnostics::enabled()
+                && building.copies_over()
+            {
+                over::diagnostics::unbound_candidate(
+                    over::diagnostics::Pipeline::Compute(inner.id),
+                    interface.reads_unbound,
+                    &self.declared,
+                    self.textures.iter().filter_map(Option::as_deref),
+                    accesses.overs(interface, false, true),
+                );
+            }
             let written = accesses.overs(interface, true, true);
             building.overs_after(written, interface.writes_unbound);
             // Marked after the hazards' barrier, which may have split the recording at a signal:
@@ -1844,7 +1986,60 @@ impl ComputeCommandEncoder {
                 // The barriers before its pieces started the hazard sets again, and its later
                 // pieces come after them: what the dispatch touches goes back in the sets.
                 if arena.is_some() {
-                    recording(&mut self.building).mark_dispatch(interface, &accesses);
+                    let _ = recording(&mut self.building).mark_dispatch(words, interface, &accesses);
+                }
+                Ok(())
+            }
+            (
+                None,
+                Grid::Commands {
+                    buffer,
+                    range,
+                    selection,
+                },
+            ) => {
+                let place = interface
+                    .fields
+                    .iter()
+                    .find_map(|f| matches!(f.value, FieldValue::CommandRegion).then_some(f.place))
+                    .ok_or(Error::Unsupported(Gap::IndirectCommandBuffers {
+                        kind: crate::IndirectCommandsKind::ComputeCommands,
+                    }))?;
+                let bound = (&self.slots[..], &self.textures[..], &self.samplers[..]);
+                let facts = (bound, self.facts.nil, align, self.facts.rows);
+                self.parameters
+                    .fill(kernel, facts, ids, (&[0; 32], None, 0));
+                let building = recording(&mut self.building);
+                building.keep_block(buffer.records());
+                let address = selection.map_or(0, |(b, offset)| b.gpu_address() + offset);
+                let prepare = core.own.pipeline(core, OwnKernel::DispatchExecution)?;
+                let batch_size =
+                    ((CHUNK - Execution::output(0)) / u64::from(Execution::STRIDE)) as u32;
+                for first in (range.clone()).step_by(batch_size as usize) {
+                    let count = (range.end - first).min(batch_size);
+                    let header = Execution::header(
+                        buffer.gpu_resource_id(),
+                        address,
+                        first,
+                        count,
+                        local[0],
+                    );
+                    let batch = building.prepare_commands(core, prepare, header, count)?;
+                    for i in 0..count {
+                        let at = Execution::output(i);
+                        let region = batch.address + at + u64::from(Execution::REGION_AT);
+                        let (bytes, offset) = match place {
+                            Place::Push(n) => (&mut self.parameters.push, n as usize),
+                            Place::Block(n) => (&mut self.parameters.block, n as usize),
+                        };
+                        bytes[offset..offset + 8].copy_from_slice(&region.to_le_bytes());
+                        building.record_dispatch(
+                            core,
+                            (vk_pipeline, interface.planes),
+                            &mut self.parameters,
+                            &Launch::Prepared(batch.buffer, batch.offset + at),
+                        )?;
+                    }
                 }
                 Ok(())
             }
@@ -1882,6 +2077,39 @@ impl ComputeCommandEncoder {
         }
         if recorded.is_ok() && self.facts.levels {
             recording(&mut self.building).count(Metric::LevelFieldCommands);
+        }
+        if recorded.is_ok() && crate::display_trace::active() {
+            let building = recording(&mut self.building);
+            let command = building.trace_command();
+            let matched = crate::display_trace::shader_writes(
+                "m2v_surface_compute_write",
+                building.trace_work,
+                command,
+                accesses.overs(interface, true, true),
+                inner.id,
+            );
+            if matched.is_some() {
+                let parent = interface.textures.iter().find_map(|&(slot, access)| {
+                    if !access.writes() {
+                        return None;
+                    }
+                    crate::display_trace::display_texture(
+                        self.textures.get(slot as usize)?.as_deref()?,
+                    )
+                });
+                let reads = interface.textures.iter().filter_map(|&(slot, access)| {
+                    let texture = self.textures.get(slot as usize)?.as_deref()?;
+                    access.reads().then_some((0, u64::from(slot), texture))
+                });
+                crate::display_trace::shader_inputs(
+                    "m2v_surface_compute_input",
+                    building.trace_work,
+                    command,
+                    reads,
+                    &self.declared,
+                    parent,
+                );
+            }
         }
         if recorded.is_ok() && self.facts.rows != 0 {
             recording(&mut self.building).count(Metric::RowsDispatches);
@@ -2342,6 +2570,17 @@ impl Parameters {
                     };
                     bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
                 }
+                FieldValue::TextureExtent(slot) => {
+                    let (width, height) = match textures.get(slot as usize) {
+                        Some(Some(texture)) if texture.gpu_resource_id().to_bits() != 0 => {
+                            let view = texture.descriptor();
+                            (view.width, view.height)
+                        }
+                        _ => (0, 0),
+                    };
+                    bytes[at..at + 4].copy_from_slice(&width.to_le_bytes());
+                    bytes[at + 4..at + 8].copy_from_slice(&height.to_le_bytes());
+                }
                 FieldValue::TextureLevels(slot) => {
                     let count = match textures.get(slot as usize) {
                         Some(Some(texture)) => texture.level_count(),
@@ -2361,6 +2600,8 @@ impl Parameters {
                     let index = sampler_ids.get(place).copied().unwrap_or(0);
                     bytes[at..at + 4].copy_from_slice(&index.to_le_bytes());
                 }
+                // Patched in place for each prepared command after the shared bindings.
+                FieldValue::CommandRegion => {}
                 FieldValue::DispatchRegion => bytes[at..at + 32].copy_from_slice(region),
                 FieldValue::PrivateArena => bytes[at..at + 8].copy_from_slice(&arena.to_le_bytes()),
                 FieldValue::StageInRegion => {
@@ -2640,14 +2881,14 @@ impl Accesses<'_> {
     /// in the hazard sets ([`Buffer::tracked_id`], [`Texture::tracked_id`]: a heap's resources
     /// take the heap's) and its own as bytes ([`Buffer::id`], [`Texture::hazard_id`]), the two
     /// equal but for a resource that takes a shared id.
-    pub(crate) fn each<'b>(
+    pub(crate) fn each_with_kind<'b>(
         &'b self,
         interface: &'b Interface,
-    ) -> impl Iterator<Item = ([u32; 2], Access)> + 'b {
+    ) -> impl Iterator<Item = (([u32; 2], bool), Access)> + 'b {
         let slots = interface.buffers.iter().filter_map(move |&(slot, access)| {
             match self.slots.get(slot as usize) {
                 Some(Slot::Buffer { buffer, .. }) => {
-                    Some(([buffer.tracked_id(), buffer.id()], access))
+                    Some((([buffer.tracked_id(), buffer.id()], false), access))
                 }
                 _ => None,
             }
@@ -2658,8 +2899,10 @@ impl Accesses<'_> {
             .filter_map(move |&(slot, access)| {
                 let texture = self.textures.get(slot as usize)?.as_ref()?;
                 match (self.rows >> slot & 1 == 1, texture.texel_rows()) {
-                    (true, Some((_, buffer))) => Some(([buffer.tracked_id(), buffer.id()], access)),
-                    _ => Some(([texture.tracked_id(), texture.hazard_id()], access)),
+                    (true, Some((_, buffer))) => {
+                        Some((([buffer.tracked_id(), buffer.id()], false), access))
+                    }
+                    _ => Some((([texture.tracked_id(), texture.hazard_id()], true), access)),
                 }
             });
         slots
@@ -2667,9 +2910,11 @@ impl Accesses<'_> {
             .chain(
                 self.declared
                     .iter()
-                    .map(move |&([own, tracked], access, ..)| ([tracked, own], access)),
+                    .map(move |&([own, tracked], access, ref tex, ..)| {
+                        (([tracked, own], tex.is_some()), access)
+                    }),
             )
-            .chain((self.indirect).map(|([own, tracked], _)| ([tracked, own], Access::Read)))
+            .chain((self.indirect).map(|([own, tracked], _)| (([tracked, own], false), Access::Read)))
     }
 
     /// Each resource the dispatch of a kernel of `interface` reaches, as the copies over buffers
@@ -2767,11 +3012,11 @@ impl Building {
     fn dispatch_hazards(
         &mut self,
         serial: bool,
+        words: bool,
         interface: &Interface,
         accesses: &Accesses<'_>,
     ) -> Result<bool, Error> {
         let indirect = accesses.indirect.is_some();
-        let reach = Reach::Dispatches { indirect };
         let command = self.current_command()?;
         let owed = self.owed();
         // In either kind of encoder: the barriers since a write may have left indirect argument
@@ -2783,11 +3028,21 @@ impl Building {
         let ordered = serial || owed.is_some();
         let mut depends = Depends::default();
         let mut writes = false;
-        for ([tracked, own], access) in accesses.each(interface).filter(|_| ordered) {
+        let mut reads_written = false;
+        let mut image_depends_write = false;
+        for (([tracked, own], is_image), access) in accesses.each_with_kind(interface).filter(|_| ordered) {
             writes |= access.writes();
             let Some(on) = hazards.dependency(tracked, access) else {
                 continue;
             };
+            if on == Dependency::Write {
+                if access.reads() {
+                    reads_written = true;
+                }
+                if is_image {
+                    image_depends_write = true;
+                }
+            }
             let on = match own == tracked {
                 true => Some(on),
                 false => hazards.own_dependency(own, access),
@@ -2804,8 +3059,27 @@ impl Building {
             && ((interface.reads_unbound && hazards.wrote())
                 || (interface.writes_unbound && hazards.touched())
                 || (writes && hazards.read_wild()));
+        if interface.reads_unbound && hazards.wrote() {
+            reads_written = true;
+        }
+        let wrote_any = hazards.wrote();
+        let buffer_only = !words
+            && !hazards.wrote_image()
+            && !image_depends_write
+            && !depends.shared
+            && matches!(owed, None | Some(Owed::EncoderEnd | Owed::Unbound));
         let conflict = serial && (depends.any() || unbound);
         if owed.is_some() || conflict || args {
+            let reach = if buffer_only {
+                Reach::BufferDispatches {
+                    indirect,
+                    wrote: wrote_any,
+                    reads_written,
+                    uniform_read: !interface.uniform_masks.is_empty(),
+                }
+            } else {
+                Reach::Dispatches { indirect }
+            };
             let cause = if depends.write {
                 Metric::DispatchAfterWriteBarriers
             } else if depends.read {
@@ -2828,26 +3102,37 @@ impl Building {
             self.barrier(command, reach, cause);
             self.hazards().clear();
         }
-        Ok(self.mark_dispatch(interface, accesses))
+        Ok(self.mark_dispatch(words, interface, accesses))
     }
 
     /// Adds what a dispatch of a kernel of `interface` touches to the hazard sets. True where it
     /// writes.
-    fn mark_dispatch(&mut self, interface: &Interface, accesses: &Accesses<'_>) -> bool {
+    fn mark_dispatch(&mut self, words: bool, interface: &Interface, accesses: &Accesses<'_>) -> bool {
         let hazards = self.hazards();
         let mut wrote = false;
-        for ([tracked, own], access) in accesses.each(interface) {
+        for (([tracked, own], is_image), access) in accesses.each_with_kind(interface) {
             hazards.mark(tracked, access);
             if own != tracked {
                 hazards.mark_own(own, access);
+                if access.writes() {
+                    hazards.note_image_write();
+                }
             }
-            wrote |= access.writes();
+            if access.writes() {
+                wrote = true;
+                if is_image || words {
+                    hazards.note_image_write();
+                }
+            }
         }
         if interface.reads_unbound {
             hazards.mark_wild_read();
         }
         if interface.writes_unbound {
             hazards.mark_wild_write();
+            if interface.unbound_storage {
+                hazards.note_image_write();
+            }
             wrote = true;
         }
         if wrote {
@@ -2876,7 +3161,7 @@ impl Building {
         let push = &parameters.push[..];
         debug_assert!(push.len() <= core.translator.profile().push_window() as usize);
         let command = self.command(Reach::Dispatches {
-            indirect: matches!(launch, Launch::Indirect(..)),
+            indirect: !matches!(launch, Launch::Direct(..)),
         })?;
         // SAFETY: the command buffer is the current segment's, recording outside any render pass;
         // the pipeline is the device's, of its layout, and the window lies in the layout's one
@@ -2898,6 +3183,9 @@ impl Building {
                 Launch::Direct(groups) => {
                     device.cmd_dispatch(command, groups[0], groups[1], groups[2]);
                 }
+                Launch::Prepared(buffer, offset) => {
+                    device.cmd_dispatch_indirect(command, buffer, offset)
+                }
                 Launch::Indirect(buffer, offset) => {
                     let (reached, at) = buffer.device_range();
                     device.cmd_dispatch_indirect(command, reached, at + offset);
@@ -2905,5 +3193,40 @@ impl Building {
             }
         }
         Ok(())
+    }
+}
+
+impl Building {
+    /// One ring allocation per batch. Every indirect read and every shader read of a
+    /// region follows the preparation, including when an earlier encoder wrote the ICB.
+    fn prepare_commands(
+        &mut self,
+        core: &Core,
+        pipeline: vk::Pipeline,
+        header: [u8; 32],
+        count: u32,
+    ) -> Result<Placed, Error> {
+        let batch = self.reserve_ring(Execution::output(count))?;
+        let placed = batch.placed;
+        let command = self.current_command()?;
+        self.barrier(command, Reach::Commands, Metric::OtherBarriers);
+        let push = placed.address.to_le_bytes();
+        // SAFETY: the reservation holds the header and every output. This command buffer
+        // is recording outside rendering and keeps the ring through retirement. The kernel
+        // takes one address in the shared layout and bounds its last workgroup by count.
+        unsafe {
+            batch.write(0, &header);
+            self.bind_compute(core, command, pipeline);
+            if self.push_needed(&push) {
+                core.device
+                    .cmd_push_constants(command, core.layout, PUSH_STAGES, 0, &push);
+            }
+            core.device
+                .cmd_dispatch(command, count.div_ceil(Execution::WIDTH), 1, 1);
+        }
+        self.barrier(command, Reach::Commands, Metric::OtherBarriers);
+        self.wrote_host();
+        self.check_dispatch_batch(batch);
+        Ok(placed)
     }
 }

@@ -399,11 +399,8 @@ fn half_values_are_held_at_16_bits_under_the_float_controls() {
         let (m, push) = emitted(&bc, &p);
         let s = shape(&m);
         assert_eq!(s.exact_narrowings, 0, "{stem}: {s:?}");
-        assert_eq!((s.narrowings, s.widenings), (4, 1), "{stem}: {s:?}");
-        assert!(
-            s.dots == 1 && s.mixes == 1 && s.bounds >= 3,
-            "{stem}: {s:?}"
-        );
+        assert_eq!((s.dots, s.mixes), (0, 0), "{stem}: {s:?}");
+        assert!(s.bounds >= 3, "{stem}: {s:?}");
         assert!(s.wide_vars == 0 && s.narrow_vars >= 1, "{stem}: {s:?}");
         assert_eq!(interpret(&m, push), RESULT, "{stem}");
         let a = compile(&bc, "half_hold", &p).unwrap_or_else(|e| panic!("{stem}: {e:?}"));

@@ -332,16 +332,24 @@ impl SetPools {
 /// Err: [`Error::Vulkan`] where the device makes none.
 fn make(core: &Core, kind: Kind) -> Result<Pool, Error> {
     let (types, count, layout) = kind.of(core);
-    let mut sizes = [vk::DescriptorPoolSize::default(); 2];
+    let mut sizes = [vk::DescriptorPoolSize::default(); 3];
     for (size, &ty) in sizes.iter_mut().zip(types) {
         *size = vk::DescriptorPoolSize {
             ty,
             descriptor_count: POOL_SETS * count,
         };
     }
+    let mut len = types.len();
+    if matches!(kind, Kind::Buffers) {
+        sizes[len] = vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::SAMPLER,
+            descriptor_count: POOL_SETS * crate::presets::PRESET_SAMPLER_COUNT as u32,
+        };
+        len += 1;
+    }
     let info = vk::DescriptorPoolCreateInfo::default()
         .max_sets(POOL_SETS)
-        .pool_sizes(&sizes[..types.len()]);
+        .pool_sizes(&sizes[..len]);
     // SAFETY: the info is complete.
     let pool = unsafe { core.device.create_descriptor_pool(&info, None) }
         .map_err(Error::vulkan("vkCreateDescriptorPool"))?;

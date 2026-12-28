@@ -3136,6 +3136,73 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         });
     }
 
+    /// Moving a bound argument has to change the push address and check alignment again.
+    /// Exercise both forms of rebinding, including recovery after a refused draw.
+    #[test]
+    fn every_device_draws_from_the_new_offset_of_the_same_buffer() {
+        let Some(library) = examples() else {
+            return;
+        };
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device(Label::DrawArgumentOffset, |name, _, device| {
+            let state = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(1).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut e = cb.render_command_encoder(&pass(&color, None)).unwrap();
+            e.set_render_pipeline_state(&state).unwrap();
+            e.set_vertex_buffer(Some(&positions), 24, 0).unwrap();
+            e.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+            e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .unwrap();
+            e.set_vertex_buffer_offset(1, 1).unwrap();
+            assert!(matches!(
+                e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0),
+                Err(Error::Refused(Refusal::BufferOffsetAlignment {
+                    index: 1,
+                    offset: 1,
+                    ..
+                }))
+            ));
+            e.set_vertex_buffer_offset(48, 1).unwrap();
+            e.set_scissor_rect(ScissorRect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 8,
+            });
+            e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .unwrap();
+            e.set_vertex_buffer(Some(&colors), 96, 1).unwrap();
+            e.set_scissor_rect(ScissorRect {
+                x: 4,
+                y: 0,
+                width: 4,
+                height: 8,
+            });
+            e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .unwrap();
+            e.set_vertex_buffer(None, 0, 1).unwrap();
+            assert!(matches!(
+                e.set_vertex_buffer_offset(0, 1),
+                Err(Error::Refused(Refusal::NoBufferAtIndex { index: 1 }))
+            ));
+            e.end_encoding();
+            run(name, &cb);
+            assert_eq!(
+                read(&color, 4),
+                texels(|x, _| if x < 4 { BLUE } else { WHITE }),
+                "{name}"
+            );
+        });
+    }
+
     /// An attribute whose value reaches only a varying a function constant gates off is not read,
     /// as Metal's specialized function marks it inactive: with `has_color` false, a vertex
     /// descriptor of attribute 0 alone makes the state (no `VertexAttribute { attribute: 1 }`
@@ -3184,6 +3251,15 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             draw(encoder.set_render_pipeline_state(&state));
+            draw(encoder.set_vertex_buffer(Some(&vertices), 0, 0));
+            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            encoder
+                .set_vertex_buffer_offset(vertices.length(), 0)
+                .unwrap();
+            assert!(matches!(
+                encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0),
+                Err(Error::Refused(Refusal::VertexBufferOffset { index: 0, offset, length })) if offset == length
+            ));
             draw(encoder.set_vertex_buffer(Some(&vertices), 0, 0));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
             encoder.end_encoding();
@@ -3908,6 +3984,167 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
         d.storage_mode = StorageMode::Shared;
         d.mipmap_level_count = levels;
         (device.new_texture(&d, Some(index))).unwrap_or_else(|error| panic!("{format:?}: {error}"))
+    }
+
+    /// Read a combined target's depth as a texture while replacing its stencil. The first
+    /// draw sees the clear. The next encoder loads both aspects and reads through a view.
+    /// A depth-writing draw followed by a barrier must refresh the same shadow, and the
+    /// stencil test must still see the first encoder's writes.
+    #[test]
+    fn every_device_reads_an_attached_depth_through_a_shadow() {
+        use crate::tests::layouts::{image_copies, Recording};
+        use crate::{AttachmentReadCause, LoadAction, StoreAction};
+
+        let Some(library) = examples() else {
+            return;
+        };
+        let _recording = Recording::start();
+        let format = PixelFormat::Depth32FloatStencil8;
+        let rgba = PixelFormat::RGBA8Unorm;
+        let pipeline = |fragment| {
+            let mut d = descriptor(&library, fragment, rgba);
+            d.depth_format = Some(format);
+            d.stencil_format = Some(format);
+            d
+        };
+        let reading = pipeline("first_texel_fragment");
+        let plain = pipeline("colored_fragment");
+        each_device(Label::DepthStencilAttachmentRead, |name, _, device| {
+            let first = IndexClass::Texture.range().start;
+            device
+                .grant_indices(IndexClass::Texture, first, 2)
+                .expect("indices");
+            let reading = state(name, &device, &reading);
+            let plain = state(name, &device, &plain);
+            let color = target(&device, rgba, TextureUsage::RENDER_TARGET);
+            let mut d = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
+            d.usage = TextureUsage::SHADER_READ
+                | TextureUsage::RENDER_TARGET
+                | TextureUsage::PIXEL_FORMAT_VIEW;
+            d.storage_mode = StorageMode::Private;
+            let counters = device.counters();
+            let before = counters.gauges();
+            let depth = device.new_texture(&d, Some(first)).expect("a depth target");
+            let view = depth
+                .new_texture_view(format, TextureType::Type2D, 0..1, 0..1, Some(first + 1))
+                .expect("a sampled view");
+            assert_eq!(
+                counters.gauges().shadows,
+                before.shadows,
+                "{name}: lazy shadow"
+            );
+            let mut buffers = Buffers::new(&device);
+            let positions = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
+            let zero = buffers.of(&device, &floats(&[0.0; 12]));
+            let blue = buffers.of(&device, &floats(&[BLUE; 3].concat()));
+            let mut writes = DepthStencilDescriptor::default();
+            writes.depth_write_enabled = true;
+            let writes = device.new_depth_stencil_state(&writes);
+            let mut replace = DepthStencilDescriptor::default();
+            let mut equal = DepthStencilDescriptor::default();
+            for face in [
+                &mut replace.front_face_stencil,
+                &mut replace.back_face_stencil,
+            ] {
+                face.depth_stencil_pass_operation = StencilOperation::Replace;
+            }
+            for face in [&mut equal.front_face_stencil, &mut equal.back_face_stencil] {
+                face.stencil_compare_function = CompareFunction::Equal;
+            }
+            let replace = device.new_depth_stencil_state(&replace);
+            let equal = device.new_depth_stencil_state(&equal);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let handle = device.core().device.handle();
+            let copies = image_copies(handle).len();
+            let initial = counters.metrics();
+            let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut pass = pass(&color, Some(&depth));
+            pass.color_attachments[0].store_action = StoreAction::Store;
+            pass.depth_attachment.texture = Some(depth.clone());
+            pass.depth_attachment.clear_depth = 1.0;
+            pass.depth_attachment.store_action = StoreAction::Store;
+            pass.stencil_attachment.store_action = StoreAction::Store;
+            for (load, texture) in [(LoadAction::Clear, &depth), (LoadAction::Load, &view)] {
+                pass.depth_attachment.load_action = load;
+                pass.stencil_attachment.load_action = load;
+                let command = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command.render_command_encoder(&pass).expect("an encoder");
+                ok(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                ok(encoder.set_vertex_buffer(Some(&zero), 0, 1));
+                ok(encoder.set_fragment_texture(Some(texture), 0));
+                ok(encoder.set_render_pipeline_state(&reading));
+                encoder.set_stencil_reference_value(0x5a);
+                ok(encoder.set_depth_stencil_state(Some(&writes)));
+                assert!(
+                    matches!(
+                        encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0),
+                        Err(Error::Unsupported(Gap::Draw {
+                            kind: DrawKind::AttachmentRead {
+                                cause: AttachmentReadCause::DepthStencil
+                            }
+                        }))
+                    ),
+                    "{name}: simultaneous depth write"
+                );
+                let clear = load == LoadAction::Clear;
+                ok(encoder.set_depth_stencil_state(Some(if clear { &replace } else { &equal })));
+                ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                if !clear {
+                    ok(encoder.set_render_pipeline_state(&plain));
+                    ok(encoder.set_depth_stencil_state(Some(&writes)));
+                    ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                    ok(encoder.memory_barrier());
+                    ok(encoder.set_render_pipeline_state(&reading));
+                    ok(encoder.set_depth_stencil_state(Some(&equal)));
+                    ok(encoder.set_vertex_buffer(Some(&blue), 0, 1));
+                    ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                }
+                encoder.end_encoding();
+                run(name, &command);
+                let want = if clear { [255, 0] } else { [0, 255] };
+                for pixel in read(&color, 4).chunks_exact(4) {
+                    assert_eq!([pixel[0], pixel[2]], want, "{name}: red and blue");
+                }
+            }
+            let after = counters.metrics();
+            assert_eq!(
+                after.attachment_read_copies - initial.attachment_read_copies,
+                3
+            );
+            assert_eq!(
+                after.attachment_read_copy_bytes - initial.attachment_read_copy_bytes,
+                u64::from(3 * SIDE * SIDE * 5)
+            );
+            assert_eq!(counters.gauges().shadows, before.shadows + 1);
+            assert_eq!(
+                counters.gauges().descriptor_slots,
+                before.descriptor_slots + 2
+            );
+            let mask = (vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL).as_raw();
+            let layouts = if device.core().unified_layouts {
+                [vk::ImageLayout::GENERAL; 2]
+            } else {
+                [
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                ]
+            };
+            let recorded: Vec<_> = image_copies(handle)
+                .into_iter()
+                .skip(copies)
+                .filter(|copy| copy.source == depth.image())
+                .collect();
+            assert_eq!(recorded.len(), 3, "{name}: shadow copies");
+            for copy in recorded {
+                assert_eq!(
+                    copy.layouts.map(vk::ImageLayout::as_raw),
+                    layouts.map(vk::ImageLayout::as_raw)
+                );
+                assert_eq!(copy.aspects.len(), 1);
+                assert_eq!(copy.aspects[0].map(vk::ImageAspectFlags::as_raw), [mask; 2]);
+            }
+        });
     }
 
     /// A draw reads, through a texture, the attachment its own pass renders, as Metal reads a
@@ -5361,6 +5598,328 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
             }
             drop(samples);
             println!("{name}: each mask kept its own samples");
+        });
+    }
+
+    const HALF_DISCARD_CASES: &str = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+declare void @air.discard_fragment()
+declare ptr addrspace(2) @air.get_read_sampler()
+declare { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
+declare half @air.fma.f16(half, half, half)
+declare <4 x half> @air.fma.v4f16(<4 x half>, <4 x half>, <4 x half>)
+declare half @air.dot.v3f16(<3 x half>, <3 x half>)
+declare <4 x half> @air.mix.v4f16(<4 x half>, <4 x half>, <4 x half>)
+declare half @air.sqrt.f16(half)
+
+define <4 x half> @half_mul_discard(<4 x float> %pos, <4 x float> %col, ptr addrspace(1) %mask, ptr addrspace(1) %art) {
+entry:
+  %xy = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %coord = tail call <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float> %xy)
+  %s = tail call ptr addrspace(2) @air.get_read_sampler()
+  %mr = tail call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %mask, ptr addrspace(2) %s, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %mv = extractvalue { <4 x half>, i8 } %mr, 0
+  %a = extractelement <4 x half> %mv, i64 0
+  %b = extractelement <4 x half> %mv, i64 1
+  %cov = fmul half %a, %b
+  %zero = fcmp oeq half %cov, 0xH0000
+  br i1 %zero, label %drop, label %keep
+drop:
+  tail call void @air.discard_fragment()
+  br label %keep
+keep:
+  %ar = tail call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %art, ptr addrspace(2) %s, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %av = extractvalue { <4 x half>, i8 } %ar, 0
+  %cv0 = insertelement <4 x half> poison, half %cov, i64 0
+  %cv = shufflevector <4 x half> %cv0, <4 x half> poison, <4 x i32> zeroinitializer
+  %out = fmul <4 x half> %av, %cv
+  ret <4 x half> %out
+}
+
+define <4 x half> @half_fast_mad_discard(<4 x float> %pos, <4 x float> %col, ptr addrspace(1) %mask, ptr addrspace(1) %art) {
+entry:
+  %xy = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %coord = tail call <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float> %xy)
+  %s = tail call ptr addrspace(2) @air.get_read_sampler()
+  %mr = tail call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %mask, ptr addrspace(2) %s, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %mv = extractvalue { <4 x half>, i8 } %mr, 0
+  %a = extractelement <4 x half> %mv, i64 0
+  %b = extractelement <4 x half> %mv, i64 1
+  %c = extractelement <4 x half> %mv, i64 2
+  %p = fmul fast half %a, %b
+  %cov = fadd fast half %p, %c
+  %zero = fcmp oeq half %cov, 0xH0000
+  br i1 %zero, label %drop, label %keep
+drop:
+  tail call void @air.discard_fragment()
+  br label %keep
+keep:
+  %ar = tail call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %art, ptr addrspace(2) %s, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %av = extractvalue { <4 x half>, i8 } %ar, 0
+  %cv0 = insertelement <4 x half> poison, half %cov, i64 0
+  %cv = shufflevector <4 x half> %cv0, <4 x half> poison, <4 x i32> zeroinitializer
+  %mp = fmul fast <4 x half> %av, %cv
+  %out = fadd fast <4 x half> %mp, %mv
+  ret <4 x half> %out
+}
+
+define <4 x half> @half_fma_vec_discard(<4 x float> %pos, <4 x float> %col, ptr addrspace(1) %mask, ptr addrspace(1) %art) {
+entry:
+  %xy = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %coord = tail call <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float> %xy)
+  %s = tail call ptr addrspace(2) @air.get_read_sampler()
+  %mr = tail call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %mask, ptr addrspace(2) %s, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %mv = extractvalue { <4 x half>, i8 } %mr, 0
+  %a = extractelement <4 x half> %mv, i64 0
+  %b = extractelement <4 x half> %mv, i64 1
+  %c = extractelement <4 x half> %mv, i64 2
+  %cov = tail call half @air.fma.f16(half %a, half %b, half %c)
+  %zero = fcmp oeq half %cov, 0xH0000
+  br i1 %zero, label %drop, label %keep
+drop:
+  tail call void @air.discard_fragment()
+  br label %keep
+keep:
+  %ar = tail call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %art, ptr addrspace(2) %s, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %av = extractvalue { <4 x half>, i8 } %ar, 0
+  %cv0 = insertelement <4 x half> poison, half %cov, i64 0
+  %cv = shufflevector <4 x half> %cv0, <4 x half> poison, <4 x i32> zeroinitializer
+  %out = tail call <4 x half> @air.fma.v4f16(<4 x half> %av, <4 x half> %cv, <4 x half> %mv)
+  ret <4 x half> %out
+}
+
+define <4 x half> @half_mix_dot_discard(<4 x float> %pos, <4 x float> %col, ptr addrspace(1) %mask, ptr addrspace(1) %art) {
+entry:
+  %xy = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %coord = tail call <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float> %xy)
+  %s = tail call ptr addrspace(2) @air.get_read_sampler()
+  %mr = tail call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %mask, ptr addrspace(2) %s, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %mv = extractvalue { <4 x half>, i8 } %mr, 0
+  %m3 = shufflevector <4 x half> %mv, <4 x half> poison, <3 x i32> <i32 0, i32 2, i32 3>
+  %cov = tail call half @air.dot.v3f16(<3 x half> %m3, <3 x half> %m3)
+  %zero = fcmp oeq half %cov, 0xH0000
+  br i1 %zero, label %drop, label %keep
+drop:
+  tail call void @air.discard_fragment()
+  br label %keep
+keep:
+  %ar = tail call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %art, ptr addrspace(2) %s, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %av = extractvalue { <4 x half>, i8 } %ar, 0
+  %cv0 = insertelement <4 x half> poison, half %cov, i64 0
+  %cv = shufflevector <4 x half> %cv0, <4 x half> poison, <4 x i32> zeroinitializer
+  %out = tail call <4 x half> @air.mix.v4f16(<4 x half> %mv, <4 x half> %av, <4 x half> %cv)
+  ret <4 x half> %out
+}
+
+define <4 x half> @half_div_sqrt_discard(<4 x float> %pos, <4 x float> %col, ptr addrspace(1) %mask, ptr addrspace(1) %art) {
+entry:
+  %xy = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %coord = tail call <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float> %xy)
+  %s = tail call ptr addrspace(2) @air.get_read_sampler()
+  %mr = tail call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %mask, ptr addrspace(2) %s, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %mv = extractvalue { <4 x half>, i8 } %mr, 0
+  %a = extractelement <4 x half> %mv, i64 0
+  %b = extractelement <4 x half> %mv, i64 1
+  %q = fdiv half %a, %b
+  %cov = tail call half @air.sqrt.f16(half %q)
+  %zero = fcmp oeq half %cov, 0xH0000
+  br i1 %zero, label %drop, label %keep
+drop:
+  tail call void @air.discard_fragment()
+  br label %keep
+keep:
+  %ar = tail call { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1) %art, ptr addrspace(2) %s, <2 x i32> %coord, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %av = extractvalue { <4 x half>, i8 } %ar, 0
+  %cv0 = insertelement <4 x half> poison, half %cov, i64 0
+  %cv = shufflevector <4 x half> %cv0, <4 x half> poison, <4 x i32> zeroinitializer
+  %out = fdiv <4 x half> %av, %cv
+  ret <4 x half> %out
+}
+
+!air.fragment = !{!0, !10, !11, !12, !13}
+!air.version = !{!20}
+!air.language_version = !{!21}
+
+!0 = !{ptr @half_mul_discard, !1, !3}
+!10 = !{ptr @half_fast_mad_discard, !1, !3}
+!11 = !{ptr @half_fma_vec_discard, !1, !3}
+!12 = !{ptr @half_mix_dot_discard, !1, !3}
+!13 = !{ptr @half_div_sqrt_discard, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"half4"}
+!3 = !{!4, !5, !6, !7}
+!4 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+!5 = !{i32 1, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.flat", !"air.arg_type_name", !"float4", !"air.arg_name", !"color", !"air.arg_unused"}
+!6 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<half, read>", !"air.arg_name", !"mask"}
+!7 = !{i32 3, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<half, read>", !"air.arg_name", !"art"}
+!20 = !{i32 2, i32 8, i32 0}
+!21 = !{!"Metal", i32 4, i32 0, i32 0}
+"#;
+
+    /// `half` multiply, fast multiply-add, `fma`, `dot`/`mix` and `fdiv`/`sqrt` across a curved
+    /// `discard_fragment` boundary (mixed demoted and active lanes in SIMD32 subgroups) preserve
+    /// both cleared interior pixels and active border pixels without upper-half lane corruption.
+    #[test]
+    fn half_arithmetic_across_discarded_simd_lanes_preserves_kept_and_cleared_pixels() {
+        let Some(examples) = examples() else {
+            return;
+        };
+        let bitcode = match llvm_assemble_text(HALF_DISCARD_CASES) {
+            Ok(bitcode) => bitcode,
+            Err(AssembleError::Missing(why)) => {
+                eprintln!("SKIPPED: {why}");
+                return;
+            }
+            Err(error) => panic!("half discard cases: {error:?}"),
+        };
+        let frag_lib = Library::from_air(&bitcode).expect("frag lib");
+        each_device(Label::HalfDiscardCases, |name, _, device| {
+            const W: u32 = 128;
+            let mut d_tex =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA16Float, W, W);
+            d_tex.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            d_tex.storage_mode = StorageMode::Shared;
+            let c0 = device.new_texture_for_views(&d_tex).unwrap();
+
+            let mut d_ro =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA16Float, W, W);
+            d_ro.usage = TextureUsage::SHADER_READ;
+            d_ro.storage_mode = StorageMode::Shared;
+            device.grant_indices(IndexClass::Texture, 4096, 4).unwrap();
+            let mask_tex = device.new_texture(&d_ro, Some(4096)).unwrap();
+            let art_tex = device.new_texture(&d_ro, Some(4097)).unwrap();
+
+            let inside = |x: u32, y: u32| -> bool {
+                let dx = x as i32 - 64;
+                let dy = y as i32 - 64;
+                dx * dx + dy * dy < 45 * 45
+            };
+            let mut mask_bytes = vec![0u8; (W * W * 8) as usize];
+            let mut art_bytes = vec![0u8; (W * W * 8) as usize];
+            for y in 0..W {
+                for x in 0..W {
+                    let at = ((y * W + x) * 8) as usize;
+                    let cov: u16 = if inside(x, y) { 0x0000 } else { 0x3c00 };
+                    mask_bytes[at..at + 2].copy_from_slice(&cov.to_le_bytes());
+                    mask_bytes[at + 2..at + 4].copy_from_slice(&0x3c00u16.to_le_bytes());
+                    mask_bytes[at + 4..at + 6].copy_from_slice(&0x0000u16.to_le_bytes());
+                    mask_bytes[at + 6..at + 8].copy_from_slice(&0x0000u16.to_le_bytes());
+                    art_bytes[at..at + 2].copy_from_slice(&0x3800u16.to_le_bytes()); // 0.5
+                    art_bytes[at + 2..at + 4].copy_from_slice(&0x3400u16.to_le_bytes()); // 0.25
+                    art_bytes[at + 4..at + 6].copy_from_slice(&0x3a00u16.to_le_bytes()); // 0.75
+                    art_bytes[at + 6..at + 8].copy_from_slice(&0x3c00u16.to_le_bytes());
+                    // 1.0
+                }
+            }
+            let reg = Region {
+                origin: [0, 0, 0],
+                size: [W, W, 1],
+            };
+            mask_tex
+                .replace_region(
+                    reg,
+                    0,
+                    0,
+                    crate::HostBytes::from(&mask_bytes[..]),
+                    W as u64 * 8,
+                    (W * W * 8) as u64,
+                )
+                .unwrap();
+            art_tex
+                .replace_region(
+                    reg,
+                    0,
+                    0,
+                    crate::HostBytes::from(&art_bytes[..]),
+                    W as u64 * 8,
+                    (W * W * 8) as u64,
+                )
+                .unwrap();
+
+            let mut buffers = Buffers::new(&device);
+            let positions = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
+            let colors = buffers.of(&device, &floats(&[1.0; 12]));
+            let queue = device.new_command_queue(4).unwrap();
+
+            for entry in [
+                "half_mul_discard",
+                "half_fast_mad_discard",
+                "half_fma_vec_discard",
+                "half_mix_dot_discard",
+                "half_div_sqrt_discard",
+            ] {
+                let vf = StageSource::Function(FunctionDescriptor::new(
+                    examples.function("colored_vertex").unwrap(),
+                ));
+                let ff = StageSource::Function(FunctionDescriptor::new(
+                    frag_lib.function(entry).unwrap(),
+                ));
+                let mut rpd_pso = RenderPipelineDescriptor::new(vf);
+                rpd_pso.fragment = Some(ff);
+                let mut m0 = ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float);
+                m0.blending_enabled = true;
+                m0.source_rgb_blend_factor = metal2vulkan::metal::BlendFactor::One;
+                m0.destination_rgb_blend_factor =
+                    metal2vulkan::metal::BlendFactor::OneMinusSourceAlpha;
+                m0.source_alpha_blend_factor = metal2vulkan::metal::BlendFactor::One;
+                m0.destination_alpha_blend_factor =
+                    metal2vulkan::metal::BlendFactor::OneMinusSourceAlpha;
+                rpd_pso.color_attachments[0] = Some(m0);
+                let pso = state(name, &device, &rpd_pso);
+
+                let cb = queue.command_buffer().unwrap();
+                let mut rpd = RenderPassDescriptor::default();
+                rpd.color_attachments[0].texture = Some(c0.clone());
+                rpd.color_attachments[0].load_action = crate::LoadAction::Clear;
+                rpd.color_attachments[0].clear_color = crate::ClearColor::new(0.0, 0.0, 0.0, 0.0);
+                let mut enc = cb.render_command_encoder(&rpd).unwrap();
+                enc.set_render_pipeline_state(&pso).unwrap();
+                enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                enc.set_fragment_texture(Some(&mask_tex), 0).unwrap();
+                enc.set_fragment_texture(Some(&art_tex), 1).unwrap();
+                enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                    .unwrap();
+                enc.end_encoding();
+                run(name, &cb);
+
+                let mut out = vec![0u8; (W * W * 8) as usize];
+                c0.get_bytes(&mut out, W as u64 * 8, (W * W * 8) as u64, reg, 0, 0)
+                    .unwrap();
+                let mut bad_in = 0usize;
+                let mut bad_out = 0usize;
+                for y in 0..W {
+                    for x in 0..W {
+                        let at = ((y * W + x) * 8) as usize;
+                        let ch = [
+                            u16::from_le_bytes([out[at], out[at + 1]]),
+                            u16::from_le_bytes([out[at + 2], out[at + 3]]),
+                            u16::from_le_bytes([out[at + 4], out[at + 5]]),
+                            u16::from_le_bytes([out[at + 6], out[at + 7]]),
+                        ];
+                        if inside(x, y) {
+                            if ch != [0, 0, 0, 0] {
+                                bad_in += 1;
+                            }
+                        } else {
+                            let want = match entry {
+                                "half_fast_mad_discard" | "half_fma_vec_discard" => {
+                                    [0x3e00, 0x3d00, 0x3a00, 0x3c00]
+                                }
+                                _ => [0x3800, 0x3400, 0x3a00, 0x3c00],
+                            };
+                            if ch != want {
+                                bad_out += 1;
+                            }
+                        }
+                    }
+                }
+                println!("{name} [{entry}]: bad_in={bad_in}, bad_out={bad_out}");
+                assert_eq!((bad_in, bad_out), (0, 0), "{name} [{entry}]");
+            }
         });
     }
 

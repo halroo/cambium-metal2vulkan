@@ -91,6 +91,30 @@ fn every_encoder_moves_what_its_command_buffer_records_into_within_its_bound() {
     );
 }
 
+/// A merge may release a backing claim and need the submission lock. A submitter
+/// scanning writes under that lock must keep the dependency without waiting.
+#[test]
+fn a_merge_in_progress_stays_armed_without_blocking_submission() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let write = crate::EventSignalVisibility::default();
+    let (entered, merging) = channel();
+    let (release, released) = channel();
+    write.set(move || {
+        entered.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    std::thread::scope(|scope| {
+        scope.spawn(|| write.synchronize());
+        merging.recv().unwrap();
+        assert!(write.armed());
+        release.send(()).unwrap();
+        write.synchronize();
+        assert!(!write.armed());
+    });
+}
+
 /// A span from a scheduling to a GPU start lies under the GPU spans kept as their union clipped
 /// to it: overlapping spans count once, one outside it not at all, one of no length is not kept,
 /// and past `SPANS_KEPT` the oldest are no longer kept.
@@ -241,7 +265,8 @@ pub(crate) mod on_device {
     use crate::{
         host_time, AllocationId, AllocationInfo, Block, BlockMappings, Buffer, CommandBuffer,
         CommandBufferError, CommandBufferStatus, CommandQueue, Device, DeviceLoss, DeviceOptions,
-        DispatchType, Error, Fence, Gauges, Instance, MemoryClass, Metrics, Refusal, SharedEvent,
+        DispatchType, Error, Fence, Gauges, Instance, LogicalPartEnd, MemoryClass, Metrics,
+        Refusal, SharedEvent,
     };
     use ash::vk;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1145,6 +1170,70 @@ pub(crate) mod on_device {
                 Some(_) => assert_eq!((start, end), (0, 0), "{name}: {case}"),
             }
         }
+    }
+
+    /// Abandoning a partially submitted buffer preserves the visible prefix. The next signal
+    /// on the reused queue must never publish the unexecuted tail's whole-buffer writeback.
+    #[test]
+    fn every_device_discards_abandoned_terminal_visibility() {
+        use std::sync::atomic::AtomicU64;
+
+        #[derive(Default)]
+        struct Timeline(AtomicU64);
+
+        impl crate::SharedEventTimeline for Timeline {
+            fn value(&self) -> u64 {
+                self.0.load(Ordering::Acquire)
+            }
+
+            fn publish(&self, value: u64) -> std::io::Result<()> {
+                self.0.fetch_max(value, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+
+        each_device(Label::AbandonedVisibility, |name, _, device| {
+            let queue = queue(&device);
+            let event = device
+                .shared_event_with_timeline(Arc::new(Timeline::default()))
+                .expect("an external timeline");
+            let partial = queue.command_buffer().expect("the partial command buffer");
+            let calls = Arc::new(AtomicUsize::new(0));
+            let prefix = partial
+                .encode_external_signal_event(event.as_event(), 1)
+                .expect("the completed prefix");
+            let published = Arc::clone(&calls);
+            prefix.set(move || {
+                published.fetch_add(1, Ordering::SeqCst);
+            });
+            partial
+                .encode_wait_for_event(event.as_event(), 2)
+                .expect("a held tail");
+            let terminal = crate::EventSignalVisibility::default();
+            let published = Arc::clone(&calls);
+            terminal.set(move || {
+                published.fetch_add(10, Ordering::SeqCst);
+            });
+            partial
+                .synchronize_host_mirrors(0, || {}, Some(terminal.clone()))
+                .expect("terminal writeback");
+            partial.commit().expect("commit the prefix and wait");
+            within("the external signal", || event.signaled_value() == 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{name}");
+            queue.abandon();
+
+            let next = queue.command_buffer().expect("reuse the queue");
+            next.encode_external_signal_event(event.as_event(), 3)
+                .expect("a later signal");
+            next.commit().expect("commit the later signal");
+            finished(name, &partial);
+            finished(name, &next);
+            assert_eq!(partial.error(), Some(CommandBufferError::NotRun), "{name}");
+            assert_eq!(next.error(), None, "{name}");
+            within("the later signal", || event.signaled_value() == 3);
+            assert!(!terminal.armed(), "{name}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{name}");
+        });
     }
 
     /// Every chain of command buffers with nothing for the GPU, with fence updates alone, or with
@@ -2465,6 +2554,130 @@ pub(crate) mod on_device {
         });
     }
 
+    #[test]
+    fn every_device_orders_ready_logical_parts_before_later_cross_queue_work() {
+        use LogicalPartEnd::{Last, More};
+        each_device(Label::LogicalPartsOrder, |name, _, device| {
+            for (writer_busy, wait, empty_last, expected) in [
+                (false, "none", false, 0x5a5a_5a5a),
+                (false, "none", true, 0x5a5a_5a5a),
+                (true, "none", false, 0),
+                (true, "fence", false, 0x5a5a_5a5a),
+                (false, "event", false, 0x1111_1111),
+            ] {
+                let mut arena = Arena::new(&device);
+                let (written, read) = (arena.buffer(), arena.buffer());
+                let (gate, writer, reader) = (queue(&device), queue(&device), queue(&device));
+                let parts = writer.logical_parts();
+                let fence = (wait == "fence").then(|| device.new_fence());
+                let event = (wait == "event").then(|| shared_event(&device));
+                let busy_queue = if writer_busy { &writer } else { &gate };
+                behind_busy(name, &device, busy_queue, |busy, _, _| {
+                    let sent = || device.counters().metrics().submissions;
+                    for _ in 0..2 {
+                        let before = sent();
+                        let prefix = writer.command_buffer().expect("a prefix");
+                        fill(&prefix, &written, 0x1111_1111);
+                        prefix.commit_part(&parts, More).expect("a prefix commit");
+                        if !writer_busy {
+                            within(name, || sent() > before);
+                        }
+                    }
+                    let update = writer.command_buffer().expect("an update");
+                    if let Some(event) = &event {
+                        fill(&update, &written, 0x1111_1111);
+                        update
+                            .encode_wait_for_event(event.as_event(), 1)
+                            .expect("a wait");
+                    }
+                    let mut blit = update.blit_command_encoder().expect("a blit encoder");
+                    blit.fill_buffer(&written, 0..256, 0x5a).expect("a fill");
+                    if let Some(fence) = &fence {
+                        blit.update_fence(fence).expect("an update");
+                    }
+                    blit.end_encoding();
+                    let tail = if empty_last {
+                        update.commit_part(&parts, More).expect("an update commit");
+                        writer.command_buffer().expect("an empty tail")
+                    } else {
+                        update
+                    };
+                    tail.commit_part(&parts, Last).expect("a tail commit");
+
+                    let before = sent();
+                    let copy = reader.command_buffer().expect("a reader");
+                    let mut blit = copy.blit_command_encoder().expect("a blit encoder");
+                    if let Some(fence) = &fence {
+                        blit.wait_for_fence(fence).expect("a wait");
+                    }
+                    blit.copy_from_buffer_to_buffer(&written, 0, &read, 0, 256)
+                        .expect("a copy");
+                    blit.end_encoding();
+                    if let Some(event) = &event {
+                        copy.encode_signal_event(event.as_event(), 1)
+                            .expect("a signal");
+                    }
+                    copy.commit().expect("a reader commit");
+                    within(name, || sent() > before);
+                    busy.open();
+                    finished(name, &copy);
+                    finished(name, &tail);
+                    assert_eq!(copy.error(), None);
+                    assert_eq!(tail.error(), None);
+                });
+                assert_eq!(
+                    word(&read),
+                    expected,
+                    "{name}: busy={writer_busy}, {wait}, empty={empty_last}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn every_device_releases_logical_parts_without_a_tail_and_rejects_invalid_members() {
+        use LogicalPartEnd::{Last, More};
+        each_device(Label::LogicalPartsLifecycle, |name, _, device| {
+            let queue = device.new_command_queue(1).expect("a one-slot queue");
+            let refused = |cb: &CommandBuffer, parts: &crate::LogicalParts, end| {
+                assert!(matches!(
+                    cb.commit_part(parts, end),
+                    Err(Error::Refused(Refusal::LogicalPart))
+                ));
+            };
+            let parts = queue.logical_parts();
+            let prefix = queue.command_buffer().expect("a prefix");
+            refused(&prefix, &parts, Last);
+            prefix.commit_part(&parts, More).expect("a prefix commit");
+            finished(name, &prefix);
+            drop(queue.command_buffer().expect("an uncommitted tail"));
+            drop(parts);
+
+            let parts = queue.logical_parts();
+            let prefix = queue.command_buffer().expect("a new prefix");
+            prefix.commit_part(&parts, More).expect("a prefix commit");
+            finished(name, &prefix);
+            queue.abandon();
+            let next = queue.command_buffer().expect("the queue's slot is free");
+            refused(&next, &parts, Last);
+            next.commit().expect("a whole commit");
+            finished(name, &next);
+            assert_eq!(next.error(), None);
+
+            let parts = queue.logical_parts();
+            for _ in 0..2 {
+                let prefix = queue.command_buffer().expect("a prefix");
+                prefix.commit_part(&parts, More).expect("a prefix commit");
+                finished(name, &prefix);
+            }
+            let tail = queue.command_buffer().expect("a tail");
+            tail.commit_part(&parts, Last).expect("a tail commit");
+            finished(name, &tail);
+            let next = queue.command_buffer().expect("a following command buffer");
+            refused(&next, &parts, More);
+        });
+    }
+
     /// What [`wait_split`] saw: whether the copy completed within ten seconds, and the bytes of
     /// the copy and of the buffer it copied, each as runs of one value, `(value, count)`.
     type WaitSplit = (bool, Vec<(u8, usize)>, Vec<(u8, usize)>);
@@ -2858,7 +3071,8 @@ pub(crate) mod on_device {
             let (core, counters) = (device.core(), device.counters());
             let (before, given) = (counters.metrics().submissions, core.work.assigned().len());
             core.work.pause();
-            let work: Vec<CommandBuffer> = (1..=5)
+            let total = UNSEEN_JOINS as u32 + 1;
+            let work: Vec<CommandBuffer> = (1..=total)
                 .map(|word| queue_fill(&queue, &buffer, word))
                 .collect();
             core.work.resume();
@@ -2876,10 +3090,10 @@ pub(crate) mod on_device {
             let sizes: Vec<usize> = sizes.into_iter().map(|(_, count)| count).collect();
             assert_eq!(
                 (sizes, counters.metrics().submissions - before),
-                (vec![UNSEEN_JOINS, 5 - UNSEEN_JOINS], 2),
+                (vec![UNSEEN_JOINS, 1], 2),
                 "{name}: the command buffers of each submission, in order, and the submissions"
             );
-            assert_eq!(word(&buffer), 5, "{name}: the last fill");
+            assert_eq!(word(&buffer), total, "{name}: the last fill");
             drop((work, buffer, arena, queue, device));
         });
     }
@@ -4954,6 +5168,97 @@ pub(crate) mod on_device {
         });
     }
 
+    /// A kernel wait for a cross-process signal sleeps on the external value, not on
+    /// the runtime's condition variable. Loss must release it without publishing the signal.
+    #[test]
+    fn every_device_interrupts_an_external_wait_on_loss() {
+        struct Timeline {
+            entered: mpsc::Sender<()>,
+            value: std::sync::atomic::AtomicU64,
+        }
+
+        impl crate::SharedEventTimeline for Timeline {
+            fn value(&self) -> u64 {
+                self.value.load(Ordering::Acquire)
+            }
+
+            fn publish(&self, value: u64) -> std::io::Result<()> {
+                self.value.fetch_max(value, Ordering::AcqRel);
+                Ok(())
+            }
+
+            fn wait(&self, target: u64, timeout: Duration) -> Option<bool> {
+                let _ = self.entered.send(());
+                thread::sleep(timeout);
+                Some(self.value() >= target)
+            }
+        }
+
+        each_device(Label::EventHostLoss, |name, _, device| {
+            let (entered, sleeping) = mpsc::channel();
+            let event = device
+                .shared_event_with_timeline(Arc::new(Timeline {
+                    entered,
+                    value: Default::default(),
+                }))
+                .expect("a kernel timeline");
+            let queue = queue(&device);
+            let busy = Busy::new(&device);
+            let held = queue.command_buffer().expect("a command buffer");
+            let signal = held
+                .encode_external_signal_event(event.as_event(), 1)
+                .expect("a signal");
+            let writes = Arc::new(AtomicUsize::new(0));
+            let published = writes.clone();
+            signal.set(move || {
+                published.fetch_add(1, Ordering::SeqCst);
+            });
+            held.commit().expect("a commit");
+            within(name, || {
+                device.core().done.gpu_wait().is_some_and(|v| v.len() >= 3)
+            });
+            let (send, result) = mpsc::channel();
+            let answer = thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _ = send.send(
+                        event
+                            .wait_until_signaled_value(1, Duration::from_secs(3))
+                            .expect("a host wait"),
+                    );
+                });
+                sleeping.recv_timeout(PATIENCE).expect("the wait began");
+                sleeping
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("an interval without a signal must not end the wait");
+                device.report_loss(DeviceLoss {
+                    call: "vkQueuePresentKHR",
+                    result: vk::Result::ERROR_DEVICE_LOST,
+                    fault: None,
+                });
+                let answer = result.recv_timeout(Duration::from_secs(1));
+                busy.open();
+                answer
+            });
+            finished(name, &held);
+            assert_eq!(
+                held.error(),
+                Some(CommandBufferError::DeviceLost { in_flight: true }),
+                "{name}"
+            );
+            assert_eq!(event.signaled_value(), 0, "{name}: lost signal published");
+            assert_eq!(
+                writes.load(Ordering::SeqCst),
+                0,
+                "{name}: lost write published"
+            );
+            assert_eq!(
+                answer,
+                Ok(false),
+                "{name}: loss did not interrupt the external wait"
+            );
+        });
+    }
+
     /// At a loss the consumer reports, its own `vkQueuePresentKHR`'s (`Device::report_loss`): a
     /// host wait for a pending signal ends false; the command buffer in flight ends DeviceLost in
     /// flight, the held one and every later commit DeviceLost not in flight; the device names the
@@ -4982,6 +5287,15 @@ pub(crate) mod on_device {
             in_flight
                 .encode_signal_event(g.as_event(), 1)
                 .expect("a signal");
+            let terminal = crate::EventSignalVisibility::default();
+            let writes = Arc::new(AtomicUsize::new(0));
+            let published = writes.clone();
+            terminal.set(move || {
+                published.fetch_add(1, Ordering::SeqCst);
+            });
+            in_flight
+                .synchronize_host_mirrors(0, || {}, Some(terminal.clone()))
+                .expect("terminal writeback");
             let before = device.counters().metrics().submissions;
             in_flight.commit().expect("a commit");
             let held = other.command_buffer().expect("a command buffer");
@@ -4997,7 +5311,11 @@ pub(crate) mod on_device {
                         .expect("a wait outside a scheduled handler")
                 });
                 thread::sleep(Duration::from_millis(20));
+                let core = device.core();
+                within(name, || core.done.gpu_wait().is_some());
+                core.fail_wakes.store(1, Ordering::Relaxed);
                 device.report_loss(first.clone());
+                assert_eq!(core.fail_wakes.load(Ordering::Relaxed), 0, "{name}");
                 waiter.join().expect("the waiter")
             });
             assert!(
@@ -5018,6 +5336,12 @@ pub(crate) mod on_device {
 
             busy.open();
             finished(name, &in_flight);
+            assert!(!terminal.armed(), "{name}: lost writeback still armed");
+            assert_eq!(
+                writes.load(Ordering::SeqCst),
+                0,
+                "{name}: lost write published"
+            );
             finished(name, &held);
             let late = queue.command_buffer().expect("a command buffer");
             late.commit().expect("a commit");

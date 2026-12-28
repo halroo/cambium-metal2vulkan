@@ -486,14 +486,9 @@ fn the_fused_multiply_add_route_follows_the_profile() {
             Route::Native,
             "{stem}"
         );
-        let half = if crate::lower::arith::narrow::half_controls(&p) {
-            Route::F16Native
-        } else {
-            Route::Native
-        };
         assert_eq!(
             Fma::by(fma::routes(&p), float(16)).expect("half").route,
-            half,
+            Route::Native,
             "{stem}"
         );
         assert_eq!(Fma::by(fma::routes(&p), bfloat()), None, "{stem}");

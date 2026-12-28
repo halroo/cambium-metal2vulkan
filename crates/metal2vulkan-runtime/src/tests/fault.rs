@@ -991,6 +991,9 @@ mod on_device {
             drop(held);
             wait_until(&device, "the import's release", || released.load(SeqCst));
             free(mapping);
+            // None of the three submits signalled the reserved value. The completion
+            // thread has instead waited for the driver to stop accessing the batch.
+            assert!(device.quiesce(PATIENCE), "{name}: lost batch drained");
             drop((completed, failed, queue, x, arena, device));
         });
     }
@@ -998,7 +1001,7 @@ mod on_device {
     /// A loss at the completion thread's GPU wait: a command buffer held on the GPU behind a gate,
     /// the completion thread waiting on the GPU for it, and the wait made to fail as out of host
     /// memory once it returns (the tests' stand-in, `Core::fail_gpu_waits`), when the gate opens
-    /// some 100 ms after. The device's loss timing line says how long the failing wait was in the
+    /// within one wait interval. The device's loss timing line says how long the failing wait was in the
     /// driver: at least half of the time between the stand-in's arming and the gate's opening, and
     /// no longer than from the command buffer's commit to the loss.
     #[test]
@@ -1026,7 +1029,7 @@ mod on_device {
             );
             core.fail_gpu_waits.store(1, Relaxed);
             let armed = host_time();
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(crate::complete::LOSS_POLL / 4);
             let opened = host_time();
             gate.open();
             finished(name, &held);

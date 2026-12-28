@@ -84,6 +84,9 @@ pub(crate) struct Imports {
     /// the device's buffers import a dma-buf.
     #[cfg(unix)]
     pub(crate) dma_buf: Option<ash::khr::external_memory_fd::Device>,
+    /// A non-dedicated dma-buf import can itself supply a dma-buf to an explicit image.
+    #[cfg(unix)]
+    pub(crate) reexport_dma_buf: bool,
     /// The import over several dma-bufs' sparse binding, where the device was made with it
     /// ([`binds_dma_bufs`]) and its granule holds ([`Sparse::new`]).
     #[cfg(unix)]
@@ -147,7 +150,7 @@ impl Imports {
         memory: &vk::PhysicalDeviceMemoryProperties,
     ) -> Imports {
         let enabled = |name: &std::ffi::CStr| extensions.contains(&name);
-        let importable = |handle: ImportHandle| {
+        let external = |handle: ImportHandle| {
             let info = vk::PhysicalDeviceExternalBufferInfo::default()
                 .usage(floor::BUFFER_USAGE)
                 .handle_type(handle.vk());
@@ -160,12 +163,13 @@ impl Imports {
                     &mut properties,
                 )
             };
-            (properties.external_memory_properties)
-                .external_memory_features
+            let p = properties.external_memory_properties;
+            p.external_memory_features
                 .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+                .then_some(p)
         };
         let host = (enabled(ash::ext::external_memory_host::NAME)
-            && importable(ImportHandle::HostMemory))
+            && external(ImportHandle::HostMemory).is_some())
         .then(|| {
             let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut host);
@@ -178,10 +182,21 @@ impl Imports {
             )
         });
         #[cfg(unix)]
-        let dma_buf = (enabled(ash::khr::external_memory_fd::NAME)
-            && enabled(ash::ext::external_memory_dma_buf::NAME)
-            && importable(ImportHandle::DmaBuf))
-        .then(|| ash::khr::external_memory_fd::Device::new(instance, device));
+        let dma_properties = (enabled(ash::khr::external_memory_fd::NAME)
+            && enabled(ash::ext::external_memory_dma_buf::NAME))
+        .then(|| external(ImportHandle::DmaBuf))
+        .flatten();
+        #[cfg(unix)]
+        let dma_buf =
+            dma_properties.map(|_| ash::khr::external_memory_fd::Device::new(instance, device));
+        #[cfg(unix)]
+        let reexport_dma_buf = dma_properties.is_some_and(|p| {
+            let flags = p.external_memory_features;
+            flags.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+                && !flags.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
+                && p.export_from_imported_handle_types
+                    .contains(ImportHandle::DmaBuf.vk())
+        });
         let coherent = (0u32..)
             .zip(memory.memory_types_as_slice())
             .filter(|(_, kind)| kind.property_flags.contains(COHERENT))
@@ -192,6 +207,8 @@ impl Imports {
             host,
             #[cfg(unix)]
             dma_buf,
+            #[cfg(unix)]
+            reexport_dma_buf,
             #[cfg(unix)]
             sparse: None,
             coherent,
@@ -560,6 +577,22 @@ pub(crate) fn dma_buf_type(
     (taken != 0).then(|| taken.trailing_zeros()).ok_or(refused)
 }
 
+/// On unified-memory GPUs (e.g. Intel Gen11 ANV), a driver-allocated KMS scanout DMA-BUF shares
+/// system DRAM across all memory types, and `vkGetMemoryFdPropertiesKHR` may offer a non-coherent
+/// device-local index (0) ahead of the coherent Shared index (2). Filter `offered` to coherent
+/// types, preferring the runtime's Shared memory type when both offered and listed.
+#[cfg(unix)]
+fn scanout_dma_buf_offered(core: &Core, offered: u32, listed: u32) -> u32 {
+    if core.unified_memory() && (offered & core.imports.coherent) != 0 {
+        let shared_bit = 1u32 << core.memory_type(crate::MemoryClass::Shared);
+        if (offered & listed & core.imports.coherent & shared_bit) != 0 {
+            return shared_bit;
+        }
+        return offered & core.imports.coherent;
+    }
+    offered
+}
+
 /// The host-memory rule: the first type the pointer's query `offered` that the buffer's
 /// requirements `listed` and that is one of the `coherent` types.
 pub(crate) fn host_type(offered: u32, listed: u32, coherent: u32) -> Option<u32> {
@@ -588,14 +621,11 @@ impl Device {
     /// (`vkAllocateMemory`'s [`Error::Vulkan`]) the runtime closes it only where it still names the
     /// same file: Vulkan leaves it the caller's, but a driver may close it itself, and the number
     /// may name another file since. After a failure past the import (binding its buffer), the
-    /// import is freed, and the fd with it. On a device that enables
-    /// `VK_EXT_image_drm_format_modifier` and `VK_EXT_queue_family_foreign`, the block also keeps
-    /// a duplicate of `fd` while it lives, from which a texture over a buffer in it that the
-    /// device's linear image does not take makes its own import
-    /// ([`Buffer::new_texture`](crate::Buffer::new_texture)): one more open fd of the process for
-    /// each such block, closed when the block's import is freed.
-    /// Where the process has no fd to spare for it, the block keeps none, and such textures are
-    /// the counted copy ([`OverCause::Allocations`](crate::OverCause::Allocations)).
+    /// import is freed, and the fd with it. On devices with the modifier and foreign queue
+    /// family extensions, an explicit linear image over the block needs its own import.
+    /// Where Vulkan can re-export the imported payload the image takes a fresh fd on demand.
+    /// Otherwise the block holds one duplicate until its release. Without a spare fd such an
+    /// image takes the counted copy ([`OverCause::Allocations`](crate::OverCause::Allocations)).
     ///
     /// The block lives until its last handle and its last buffer, command buffer or upload are
     /// gone. The block-maker thread then frees its memory, which ends the import, and runs
@@ -630,6 +660,30 @@ impl Device {
         len: u64,
         release: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<(Block, u32), Error> {
+        self.import_dma_buf_inner(fd, len, release, false)
+    }
+
+    /// Imports a driver-allocated KMS scanout DMA-BUF for GPU-only scanout presentation, allowing
+    /// unified-memory GPUs (such as Intel ANV) to select their coherent Shared memory type even
+    /// when `vkGetMemoryFdPropertiesKHR` also lists a lower-numbered device-local type.
+    #[cfg(unix)]
+    pub fn import_scanout_dma_buf(
+        &self,
+        fd: std::os::fd::OwnedFd,
+        len: u64,
+        release: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(Block, u32), Error> {
+        self.import_dma_buf_inner(fd, len, release, true)
+    }
+
+    #[cfg(unix)]
+    fn import_dma_buf_inner(
+        &self,
+        fd: std::os::fd::OwnedFd,
+        len: u64,
+        release: Option<Box<dyn FnOnce() + Send>>,
+        scanout: bool,
+    ) -> Result<(Block, u32), Error> {
         use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
         let core = self.core();
         let handle = ImportHandle::DmaBuf;
@@ -645,9 +699,14 @@ impl Device {
         unsafe { fds.get_memory_fd_properties(handle.vk(), fd.as_raw_fd(), &mut properties) }
             .map_err(Error::vulkan("vkGetMemoryFdPropertiesKHR"))?;
         let needs = memory::import_requirements(core, len, handle.vk());
-        let offered = properties.memory_type_bits;
+        let raw_offered = properties.memory_type_bits;
         let shared_coherent = core.coherence.is_none();
         let listed = needs.memory_type_bits;
+        let offered = if scanout {
+            scanout_dma_buf_offered(core, raw_offered, listed)
+        } else {
+            raw_offered
+        };
         let index = dma_buf_type(
             handle,
             shared_coherent,
@@ -655,14 +714,18 @@ impl Device {
             listed,
             &core.imports.dma_buf_types,
         )
-        .map_err(Error::Limit)?;
+        .map_err(|mut err| {
+            if let Limit::ImportType { offered: o, .. } = &mut err {
+                *o = raw_offered;
+            }
+            Error::Limit(err)
+        })?;
         check_size(handle, len, &needs)?;
-        // On a device that may lay a texture over the import as an explicit
-        // `DRM_FORMAT_MOD_LINEAR` image, the block's own duplicate of the fd, from which each such
-        // texture's own import is made (`memory::Block::dma_buf`); where the process has no fd to
-        // spare, none, and such textures are the counted copy.
+        // Keep the payload exportable instead of retaining a descriptor for every live
+        // buffer. Only an explicit modifier image needs another import of these pages.
         let explicit = core.exports.foreign && core.exports.modifiers;
-        let duplicate = explicit
+        let reexport = explicit && core.imports.reexport_dma_buf;
+        let duplicate = (explicit && !reexport)
             .then(|| self::duplicate(core, fd.as_fd()))
             .flatten();
         let identity = identity(fd.as_raw_fd());
@@ -676,6 +739,12 @@ impl Device {
             .memory_type_index(index)
             .push_next(&mut import)
             .push_next(&mut flags);
+        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(handle.vk());
+        let info = if reexport {
+            info.push_next(&mut export)
+        } else {
+            info
+        };
         // SAFETY: an import of the dma-buf into a type its query offered and its buffers can use.
         let own = Own::Import {
             handle,

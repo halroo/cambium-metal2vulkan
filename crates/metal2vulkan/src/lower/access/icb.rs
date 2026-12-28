@@ -1,4 +1,4 @@
-//! GPU-encoded draws under the identity domains: a function's `render_command` buffer setters,
+//! GPU-encoded draws and dispatches under the identity domains: a function's `render_command` buffer setters,
 //! plain, indexed, patch and indexed patch draws and reset write the records of an indirect command
 //! buffer
 //! (`pipeline::IndirectDrawLayout`) through its `gpuResourceID`, the records' device address,
@@ -52,7 +52,11 @@
 //!   of nothing at both draws' places, which is a draw of nothing of any kind; the command's slot
 //!   words stay.
 //!
-//! Every other indirect-command operation (compute commands, mesh draws,
+//! A compute command writes the grid, threadgroup size and grid unit into a
+//! [`Dispatches`] record. A reset zeroes the whole record. The header has a separate
+//! compute capacity in place of the vertex slot count and a draw capacity of zero.
+//!
+//! Every other indirect-command operation (compute state setters, mesh draws,
 //! pipeline and render state setters, barriers, copies) is
 //! `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`. A vertex or fragment function on a
 //! device without its stage's store feature, and a device without device addresses, refuse every
@@ -72,7 +76,7 @@ use crate::lower::select::SelectCx;
 use crate::memory::leaf::k32;
 use crate::memory::provenance::Repr;
 use crate::memory::roots::k64;
-use crate::pipeline::IndirectDrawLayout as Records;
+use crate::pipeline::{IndirectDispatchLayout as Dispatches, IndirectDrawLayout as Records};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
@@ -94,6 +98,13 @@ pub struct Command {
 /// What an operation writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Write {
+    /// A concurrent dispatch. Both dimensions are AIR uint3 values.
+    Dispatch {
+        grid: ValueId,
+        local: ValueId,
+        exact_threads: bool,
+    },
+    ResetCompute,
     /// A buffer's address at `slot` (`i32`) of the vertex slots, or of the fragment slots.
     Buffer {
         fragment: bool,
@@ -184,6 +195,8 @@ impl Command {
                 ..
             } => "access.commands.draw_indexed_patches".into(),
             Write::Reset => "access.commands.reset".into(),
+            Write::Dispatch { .. } => "access.commands.dispatch".into(),
+            Write::ResetCompute => "access.commands.reset_compute".into(),
         }
     }
 
@@ -292,6 +305,18 @@ pub fn select(cx: &mut SelectCx<'_>, inst: &Inst, m: &mut Meter) -> Result<Optio
         }
     };
     let write = match op {
+        IndirectCommand::Dispatch { exact_threads } => {
+            needs(cx)?;
+            Write::Dispatch {
+                grid: value(cx, arg(2)?)?,
+                local: value(cx, arg(3)?)?,
+                exact_threads,
+            }
+        }
+        IndirectCommand::ResetComputeCommand => {
+            needs(cx)?;
+            Write::ResetCompute
+        }
         IndirectCommand::SetBuffer { stage, strided, .. }
             if matches!(stage, CommandStage::Vertex | CommandStage::Fragment) =>
         {
@@ -412,7 +437,8 @@ fn emit_address(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, a: &Address) 
     }
 }
 
-/// The header's capacity, vertex slots, fragment slots and stride at `records` (a `u64`), and the
+/// The header's capacity, vertex slots, fragment slots and stride. A dispatch
+/// (`address` absent) reads just its capacity and stride and has no slots. A draw also reads the
 /// header's address at `address` (a `u64`: a reset's or a plain draw's reset index address, an
 /// address write's nil buffer address), each read only where `records` is not 0: a word of 0, a nil command buffer's
 /// `gpuResourceID`, holds no records, and its header is all zeros, a capacity of 0, so the
@@ -425,6 +451,12 @@ fn headers(
     let zero = k64(fb, 0)?;
     let present = fb.binary(BinOp::INotEqual, records, zero)?;
     let read: ArmFn<'_, ()> = Box::new(move |fb, _| {
+        if address.is_none() {
+            let count = header(fb, records, Dispatches::CAPACITY_AT)?;
+            let stride = header(fb, records, Records::STRIDE_AT)?;
+            let zero = k32(fb, 0)?;
+            return Ok(ArmEnd::FallThrough(vec![count, zero, zero, stride]));
+        }
         let mut words = Vec::with_capacity(5);
         for at in [
             Records::CAPACITY_AT,
@@ -475,6 +507,7 @@ fn or_nil(fb: &mut FunctionBuilder<'_>, address: SValue, nil: SValue) -> BResult
 pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> BResult<()> {
     let records = cx.operand(fb, c.records)?;
     let address = match &c.write {
+        Write::Dispatch { .. } | Write::ResetCompute => None,
         Write::Reset | Write::Plain { .. } => Some(Records::RESET_INDEX_AT),
         Write::Buffer { .. } | Write::Indexed { .. } | Write::Patches { .. } => {
             Some(Records::NIL_AT)
@@ -494,6 +527,13 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
     };
     let index = cx.operand(fb, c.index)?;
     let mut valid = fb.binary(BinOp::ULessThan, index, capacity)?;
+    // A draw buffer's vertex count overlaps the compute capacity. Its stride
+    // (at least 64 bytes) distinguishes it from the compact dispatch layout.
+    if address.is_none() {
+        let bytes = k32(fb, Dispatches::STRIDE)?;
+        let is_compute = fb.binary(BinOp::IEqual, stride, bytes)?;
+        valid = fb.binary(BinOp::LogicalAnd, is_compute, valid)?;
+    }
     // The command's first byte: the records past the header, `index` strides on.
     let i = wide(fb, index)?;
     let s = wide(fb, stride)?;
@@ -502,13 +542,47 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
     let past = fb.binary(BinOp::IAdd, records, first)?;
     let command = fb.binary(BinOp::IAdd, past, scaled)?;
     let eight = k32(fb, Records::SLOT_BYTES)?;
-    let slots = fb.binary(BinOp::IAdd, vertex_slots, fragment_slots)?;
-    let index_at = fb.binary(BinOp::IMul, slots, eight)?;
-    let index_at = wide(fb, index_at)?;
-    let token = fb.binary(BinOp::IAdd, command, index_at)?;
+    let token = if address.is_none() {
+        command
+    } else {
+        let slots = fb.binary(BinOp::IAdd, vertex_slots, fragment_slots)?;
+        let index_at = fb.binary(BinOp::IMul, slots, eight)?;
+        let index_at = wide(fb, index_at)?;
+        fb.binary(BinOp::IAdd, command, index_at)?
+    };
     // Each store: its address (a `u64`), its value, and its bytes (4 or 8).
     let mut stores: Vec<(SValue, SValue, u8)> = Vec::new();
+    let mut inherited_draw = None;
     match &c.write {
+        Write::Dispatch { .. } | Write::ResetCompute => {
+            let zero = k32(fb, 0)?;
+            let data = if let Write::Dispatch {
+                grid,
+                local,
+                exact_threads,
+            } = c.write
+            {
+                let grid = cx.operand(fb, grid)?;
+                let local = cx.operand(fb, local)?;
+                [
+                    fb.composite_extract(grid, &[0])?,
+                    fb.composite_extract(grid, &[1])?,
+                    fb.composite_extract(grid, &[2])?,
+                    fb.composite_extract(local, &[0])?,
+                    fb.composite_extract(local, &[1])?,
+                    fb.composite_extract(local, &[2])?,
+                    k32(fb, u32::from(exact_threads))?,
+                    zero,
+                ]
+            } else {
+                [zero; (Dispatches::STRIDE / 4) as usize]
+            };
+            for (i, word) in data.into_iter().enumerate() {
+                let at = k64(fb, i as u64 * 4)?;
+                let to = fb.binary(BinOp::IAdd, command, at)?;
+                stores.push((to, word, 4));
+            }
+        }
         Write::Buffer {
             fragment,
             address,
@@ -561,7 +635,9 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
                 cx.operand(fb, *base_vertex)?,
                 cx.operand(fb, *base_instance)?,
             ];
-            // The plain draw's vertex count: 0.
+            // A generated indexed draw suppresses its plain draw. Inherited
+            // draws instead execute all commands through the plain stream.
+            inherited_draw = Some([count, draw[1], zero, draw[4]]);
             let words = [(8, bytes), (12, ty)]
                 .into_iter()
                 .chain(
@@ -670,6 +746,35 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
                     ..MemAccess::default()
                 },
             )?;
+        }
+        if let Some(draw) = inherited_draw {
+            // Inside the valid arm: never read a header through a nil handle.
+            let lo = header(fb, records, Records::RESET_INDEX_AT)?;
+            let hi = header(fb, records, Records::RESET_INDEX_AT + 4)?;
+            let reset = fb.binary(BinOp::BitwiseOr, lo, hi)?;
+            let zero = k32(fb, 0)?;
+            let inherited = fb.binary(BinOp::IEqual, reset, zero)?;
+            let plain: ArmFn<'_, ()> = Box::new(move |fb, _| {
+                let ty = fb.module().ty(SType::Int {
+                    width: 32,
+                    signed: false,
+                })?;
+                for (i, word) in draw.into_iter().enumerate() {
+                    let at = k64(fb, u64::from(PLAIN_AT) + 4 * i as u64)?;
+                    let at = fb.binary(BinOp::IAdd, token, at)?;
+                    let dst = fb.device_place(at, ty)?;
+                    fb.store(
+                        dst,
+                        word,
+                        MemAccess {
+                            aligned: Some(4),
+                            ..MemAccess::default()
+                        },
+                    )?;
+                }
+                Ok(ArmEnd::FallThrough(Vec::new()))
+            });
+            fb.if_(&mut (), inherited, plain, None)?;
         }
         Ok(ArmEnd::FallThrough(Vec::new()))
     });

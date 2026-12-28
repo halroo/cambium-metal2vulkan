@@ -4012,6 +4012,70 @@ attributes #1 = { convergent nounwind willreturn }
             drop(made);
             drop(device);
             within("the teardown", || counters.gauges() == Gauges::default());
+            let after_preseed = std::fs::read(&blob).expect("the merged blob").len();
+            assert!(
+                after_preseed > std::fs::metadata(&blob).map_or(0, |_| 0),
+                "{name}: blob still present after pre-seed merge"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Two concurrent devices sharing one `pipeline_cache_dir` (as concurrent desktop processes
+    /// under the same UID do) merge their `VkPipelineCache` blobs on write rather than letting
+    /// the second device's smaller cache clobber the first device's larger blob.
+    #[test]
+    fn concurrent_devices_on_one_directory_merge_pipeline_cache_blobs_without_clobbering() {
+        let (Some(k1), Some(k2), Some(k3), Some(k4)) = (
+            descriptor("a1_bool_from_float"),
+            descriptor("a1_sign_and_division"),
+            descriptor("a1_sign_and_division_precise"),
+            descriptor("ob1_storage_buffer"),
+        ) else {
+            return;
+        };
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let dir =
+                std::env::temp_dir().join(format!("m2v-rt-concurrent-merge-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            // Both devices open and seed while the directory holds no blob yet.
+            let dev_heavy = on_directory(name, physical, &dir);
+            let keeps = || keeps_creations(name, physical, |d| drop(state(name, d, &k1)));
+            if !keeps_a_blob(name, &dev_heavy) || !keeps() {
+                drop(dev_heavy);
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            }
+            let dev_light = on_directory(name, physical, &dir);
+            within("heavy seed", || dev_heavy.core().caches.is_seeded());
+            within("light seed", || dev_light.core().caches.is_seeded());
+            let blob = dev_heavy.core().caches.blob().expect("a blob").to_owned();
+
+            // Heavy device compiles three kernels and exits, writing a 3-kernel blob.
+            let h1 = state(name, &dev_heavy, &k1);
+            let h2 = state(name, &dev_heavy, &k2);
+            let h3 = state(name, &dev_heavy, &k3);
+            let hc = dev_heavy.counters();
+            drop((h1, h2, h3));
+            drop(dev_heavy);
+            within("heavy teardown", || hc.gauges() == Gauges::default());
+            let heavy_len = std::fs::metadata(&blob).expect("heavy blob").len();
+
+            // Light device (which seeded when no blob existed!) compiles one different kernel
+            // and exits: its write must merge with `heavy`'s blob rather than shrinking it.
+            let l1 = state(name, &dev_light, &k4);
+            let lc = dev_light.counters();
+            drop(l1);
+            drop(dev_light);
+            within("light teardown", || lc.gauges() == Gauges::default());
+            let merged_len = std::fs::metadata(&blob).expect("merged blob").len();
+            assert!(
+                merged_len >= heavy_len,
+                "{name}: light device clobbered heavy blob ({merged_len} < {heavy_len})"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -5055,7 +5119,7 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
             let state = state(name, &device, &descriptor);
             let created = device.counters().metrics();
             assert!(
-                matches!(state.inner.compiled.form, crate::pipeline::Form::Tiled),
+                matches!(state.inner.compiled.form, crate::pipeline::Form::Tiled { .. }),
                 "{name}: the kernel runs its grids in tiles"
             );
             assert_eq!(

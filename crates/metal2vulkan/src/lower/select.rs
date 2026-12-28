@@ -1566,6 +1566,7 @@ fn finish(
         .into());
     }
 
+    texture::push_extents(&mut cx);
     let placement = push::place(stage, push::base(&cx), p.push_window(), &cx.push);
     access::accept_placement(&cx, &placement)?;
     // On the floor every stage that pushes more than one short field ends with its tail, a hole
@@ -1745,10 +1746,14 @@ fn identity_admits(plan: &Plan) -> Result<(), Error> {
 /// parameter block's address in the push window, and a slot's bind offset where the views are
 /// reached. The match names every field, with no wildcard: a field added to [`PushField`] does not
 /// compile until it is placed on one side of it.
-fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
+fn identity_pushes(field: PushField, loc: PushLoc, views: bool, indirect: bool) -> bool {
     match field {
         PushField::ArgumentTableAddress => matches!(loc, PushLoc::Push { .. }),
         PushField::SlotBindOffset(_) => views,
+        PushField::ReplayRegionAddress => indirect,
+        PushField::DrawBufferWord(_) | PushField::DrawBufferStride(_) => {
+            matches!(loc, PushLoc::Push { .. })
+        }
         PushField::SlotGuestBase(_)
         | PushField::SlotBounds(_)
         | PushField::ZeroAddress
@@ -1759,6 +1764,7 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::TextureLevelBase(_)
         | PushField::BicubicTexels(_)
         | PushField::TextureRows(_)
+        | PushField::TextureExtent(_)
         | PushField::RowsTable
         | PushField::ConstexprSampler(_)
         | PushField::StageInRegion
@@ -1779,7 +1785,6 @@ fn identity_pushes(field: PushField, loc: PushLoc, views: bool) -> bool {
         | PushField::AmplificationId
         | PushField::AmplificationLayerOffset
         | PushField::AmplificationViewportOffset
-        | PushField::ReplayRegionAddress
         | PushField::BaseVertexInstance
         | PushField::VerticesPerPrimitive
         | PushField::TessellationFactorOffset
@@ -1805,7 +1810,9 @@ fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
     // A kernel on a device that binds its buffer arguments reaches each storage view at its
     // pushed bind offset (`AccessPlan::robust_views`).
     let views = plan.families.access.robust_views;
-    let field = (plan.push.fields.iter()).find(|f| !identity_pushes(f.field, f.loc, views));
+    let indirect = plan.stage == Stage::Kernel && plan.dispatch.as_ref().is_some_and(|d| d.at_max);
+    let field =
+        (plan.push.fields.iter()).find(|f| !identity_pushes(f.field, f.loc, views, indirect));
     if let Some(f) = field {
         return Some((
             IdentityCause::EncoderValue,
@@ -1855,7 +1862,9 @@ fn identity_refusal(plan: &Plan) -> Option<(IdentityCause, String)> {
     let sampled = &plan.families.sampler;
     let refused = [
         (
-            !(sampled.combined.iter()).all(|k| sampled.identity.contains_key(k)),
+            !(sampled.combined.iter()).all(|k| sampled.identity.contains_key(k))
+                || !(sampled.slot_heap_samplers.iter())
+                    .all(|k| sampled.slot_heap_identity.contains_key(k)),
             "a texture argument sampled through a sampler the identity sampling does not take",
         ),
         (

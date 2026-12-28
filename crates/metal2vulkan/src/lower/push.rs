@@ -179,6 +179,7 @@ pub const fn shape(f: PushField) -> FieldShape {
         // A Metal address, low word first: the same eight bytes as a `u64`, readable without
         // `shaderInt64`.
         PushField::SlotGuestBase(_) => FieldShape::UVec2,
+        PushField::DrawBufferWord(_) | PushField::DrawBufferStride(_) => FieldShape::U32,
         // Region base `xyz` and grid `xyz`, one 4-vector each (`w` unused); a stage-in region's
         // origin and size the same way.
         PushField::DispatchRegion | PushField::StageInRegion => FieldShape::UVec4Array(2),
@@ -211,8 +212,8 @@ pub const fn shape(f: PushField) -> FieldShape {
         // The identity domains' zero range, an indirect command buffer's execution range, and the
         // rows table.
         PushField::ZeroAddress | PushField::IndirectRange | PushField::RowsTable => FieldShape::U64,
-        // A rows-capable slot's pitch, width and height.
-        PushField::TextureRows(_) => FieldShape::UVec2,
+        // A rows-capable slot's pitch and extent, or a sampled view's extent.
+        PushField::TextureRows(_) | PushField::TextureExtent(_) => FieldShape::UVec2,
         // The command of an indirect command buffer's execution, and its part's first.
         PushField::IndirectSequence | PushField::IndirectBase => FieldShape::U32,
         // A texture's mipmap level count and its levels' first storage element, an acceleration

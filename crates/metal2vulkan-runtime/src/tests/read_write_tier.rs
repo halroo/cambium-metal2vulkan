@@ -445,6 +445,7 @@ declare void @air.write_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32
                 };
                 let (_, optimal) = device.core().format_features(texture.format());
                 let reads = texture.alias().is_some()
+                    || texture.declared_read_choice().is_some()
                     || (texture.unstored().is_none()
                         && optimal
                             .contains(ash::vk::FormatFeatureFlags2::STORAGE_READ_WITHOUT_FORMAT));

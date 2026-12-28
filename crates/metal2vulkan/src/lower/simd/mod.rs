@@ -784,7 +784,8 @@ fn together(
     let mut together = BTreeSet::new();
     let barriers = &cx.families.barrier;
     let wanted = (cx.tangled.iter()).any(|&v| !barriers.threadgroup.contains(&v));
-    let returns_early = cx.inputs.partial_threadgroups || cx.inputs.flat_grid;
+    let returns_early =
+        cx.inputs.partial_threadgroups || cx.inputs.indirect_threadgroups || cx.inputs.flat_grid;
     if cx.stage != Stage::Kernel || returns_early || !wanted {
         return Ok(together);
     }
@@ -842,7 +843,10 @@ pub fn partly_live(
     }
     // A kernel's partial threadgroup leaves its lanes past the grid out of every block, as
     // another stage's groups are not whole.
-    let u = if cx.stage == Stage::Kernel && !cx.inputs.partial_threadgroups {
+    let u = if cx.stage == Stage::Kernel
+        && !cx.inputs.partial_threadgroups
+        && !cx.inputs.indirect_threadgroups
+    {
         Some(divergent::workgroup_uniformity(cx, m)?)
     } else {
         None

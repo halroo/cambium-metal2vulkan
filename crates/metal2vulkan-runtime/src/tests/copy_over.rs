@@ -1,6 +1,7 @@
 //! Textures over a buffer in an image of their own (`crate::over`): under a device cfg, on every
 //! device of the cfg's kind, RGBA8Unorm render targets over a buffer whose rows lie one alignment
-//! past the device's own pitch, which no linear image takes.
+//! past the device's own pitch. The layout stand-in reports the native pitch
+//! on explicit images too, so a driver that supports wider rows still exercises the copy.
 //!
 //! - Over a Shared buffer, once a submission: each command buffer that uses the texture, alone in
 //!   its submission, copies it in once, the host's writes between them reaching the image; a use
@@ -101,11 +102,21 @@ pub(crate) mod on_device {
         d
     }
 
-    /// One alignment past the device's own pitch for the texture's rows: no linear image takes it.
+    /// One alignment past the device's native pitch for the texture's rows.
     fn pitch(device: &Device) -> u64 {
+        wider_pitch(device, ROW)
+    }
+
+    fn wider_pitch(device: &Device, row: u64) -> u64 {
         let align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
             .expect("an alignment");
-        ROW.next_multiple_of(align) + align
+        let native = row.next_multiple_of(align);
+        // The tests below exercise copies, including on explicit-pitch devices.
+        device
+            .core()
+            .plane_layout_own_pitch
+            .store(native, std::sync::atomic::Ordering::Relaxed);
+        native + align
     }
 
     /// The buffer's consumer bytes.
@@ -1210,8 +1221,8 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
         });
     }
 
-    /// A Shared buffer of `LEN` bytes in a block of its own, and a texture of `usage` over it at
-    /// index 4096, one alignment past the device's own pitch: an image of its own.
+    /// A Shared buffer of `LEN` bytes in a block of its own, and a render target with `usage`
+    /// over it at index 4096, one alignment past the device's own pitch.
     fn copied(name: &str, device: &Device, usage: TextureUsage) -> (Block, Buffer, Texture) {
         let cpu =
             (device.take_block(MemoryClass::Shared, 1)).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1219,7 +1230,7 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
             (device.new_buffer(cpu.id, 0, LEN, Some(0))).unwrap_or_else(|e| panic!("{name}: {e}"));
         (device.grant_indices(IndexClass::Texture, 4096, 1)).expect("a grant");
         let mut d = descriptor();
-        d.usage = usage;
+        d.usage = usage | TextureUsage::RENDER_TARGET;
         let texture = (buffer.new_texture(&d, Some(4096), 0, pitch(device)))
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(
@@ -1234,6 +1245,39 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
         let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
         (encoder.fill_buffer(buffer, 0..buffer.length(), byte)).expect("a fill");
         encoder.end_encoding();
+    }
+
+    /// The fill is encoded before any copied texture exists. A later texture
+    /// must read the GPU fill, not a snapshot taken at the start of submission.
+    #[test]
+    fn a_texture_created_after_a_fill_reads_the_filled_bytes_in_the_same_segment() {
+        each_device(Label::LateTexture, |name, _, device| {
+            let cpu = device.take_block(MemoryClass::Shared, 1).expect("a block");
+            let buffer = device
+                .new_buffer(cpu.id, 0, LEN, Some(0))
+                .expect("a buffer");
+            write(&buffer, &vec![0x23; LEN as usize]);
+            device
+                .grant_indices(IndexClass::Texture, 4096, 1)
+                .expect("a grant");
+            let scratch = plain(name, &device, &texels(0));
+            let queue = device.new_command_queue(1).expect("a queue");
+            let before = copies(&device);
+            run(name, &queue, |cb| {
+                assert_eq!(device.counters().gauges().textures_copied_over, 0, "{name}");
+                fill_with(cb, &buffer, 0xC3);
+                let texture = buffer
+                    .new_texture(&descriptor(), Some(4096), 0, pitch(&device))
+                    .expect("a texture over the filled buffer");
+                assert!(texture.copied_over().is_some(), "{name}");
+                blit(cb, &texture, &scratch);
+                assert_eq!(copies(&device) - before, 1, "{name}: copy after the fill");
+            });
+            assert_eq!(copies(&device) - before, 1, "{name}: no leading copy");
+            assert!(image(name, &scratch).iter().all(|&b| b == 0xC3), "{name}");
+            drop((scratch, buffer, queue));
+            device.release_block(cpu).expect("release the block");
+        });
     }
 
     /// A draw that binds a texture over a Shared buffer in an image of its own after a fill of
@@ -1513,21 +1557,9 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
         });
     }
 
-    /// After a blit wrote a texture over a Shared buffer in an image of its own: a draw that reads
-    /// no buffer under it copies nothing; one that reads the buffer as a vertex buffer takes the
-    /// image back first, at the draw, once; and, after a second blit wrote it, a draw that reads
-    /// through an argument buffer (the owned fixture `examples/heap_draws.ll`'s
-    /// `read_argument_fragment`, an address outside its resources) takes it back first, at the
-    /// draw, the whole segment's answer. The buffer holds the second blit's texels.
-    #[test]
-    fn every_device_takes_back_a_texture_over_a_buffer_before_a_draw_reads_its_buffer() {
-        let Some(library) = draw::examples() else {
-            return;
-        };
-        let Some(heap) = draw::library(&fixtures_dir().join("examples/heap_draws.ll")) else {
-            return;
-        };
-        let colored = draw::descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+    /// A draw that takes a texture through its argument buffer.
+    fn argument_fragment_pipeline() -> Option<RenderPipelineDescriptor> {
+        let heap = draw::library(&fixtures_dir().join("examples/heap_draws.ll"))?;
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 heap.function(name).expect("the function"),
@@ -1537,6 +1569,23 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
         unbound.fragment = Some(function("read_argument_fragment"));
         unbound.color_attachments[0] =
             Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+        Some(unbound)
+    }
+
+    /// After a blit wrote a texture over a Shared buffer in an image of its own: a draw that reads
+    /// no buffer under it copies nothing; one that reads the buffer as a vertex buffer takes the
+    /// image back first, at the draw, once; and, after a second blit wrote it, a draw that reads
+    /// through an argument buffer takes it back before the draw. The buffer holds the second
+    /// blit's texels.
+    #[test]
+    fn every_device_takes_back_a_texture_over_a_buffer_before_a_draw_reads_its_buffer() {
+        let Some(library) = draw::examples() else {
+            return;
+        };
+        let Some(unbound) = argument_fragment_pipeline() else {
+            return;
+        };
+        let colored = draw::descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         each_device(Label::OverRead, |name, _, device| {
             let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             let colored = draw::state(name, &device, &colored);
@@ -1607,6 +1656,317 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
         });
     }
 
+    /// A draw into a sampled attachment over a Shared buffer takes its earlier contents back
+    /// before the argument-buffer read, then owes the texels the draw itself writes when the
+    /// command buffer ends.
+    #[test]
+    fn every_device_copies_back_an_attachment_written_after_an_unbound_read() {
+        let Some(unbound) = argument_fragment_pipeline() else {
+            return;
+        };
+        each_device(Label::OverAttachmentWrite, |name, _, device| {
+            let state = draw::state(name, &device, &unbound);
+            let usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            let (cpu, buffer, target) = copied(name, &device, usage);
+            let (_, copy) = target.copied_over().expect("a copied attachment");
+            assert!(copy.home == ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            assert!(!copy.exported);
+            let pitch = pitch(&device);
+            let mut expected = vec![0x5a; LEN as usize];
+            write(&buffer, &expected);
+
+            let source_index = 4097;
+            device
+                .grant_indices(IndexClass::Texture, source_index, 1)
+                .expect("a grant");
+            let mut source_descriptor = descriptor();
+            source_descriptor.storage_mode = StorageMode::Shared;
+            source_descriptor.usage = TextureUsage::SHADER_READ;
+            let source = device
+                .new_texture(&source_descriptor, Some(source_index))
+                .expect("an unrelated texture");
+            let painted = [11, 79, 157, 255].repeat((WIDTH * HEIGHT) as usize);
+            source
+                .replace_region(whole(), 0, 0, painted.as_slice().into(), ROW, 0)
+                .expect("source texels");
+
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer
+                .render_command_encoder(&draw::pass(&target, None))
+                .expect("a pass over the buffer");
+            encoder
+                .set_render_pipeline_state(&state)
+                .expect("a pipeline");
+            encoder
+                .use_resource(Resource::Texture(&source), ResourceUsage::READ)
+                .expect("a declared texture read");
+            encoder
+                .set_fragment_bytes(&source.gpu_resource_id().to_bits().to_le_bytes(), 0)
+                .expect("an argument buffer");
+            let before = copies(&device);
+            encoder
+                .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .expect("a draw into the copied attachment");
+            assert_eq!(
+                copies(&device) - before,
+                1,
+                "{name}: copied before the draw"
+            );
+            encoder.end_encoding();
+            draw::run(name, &command_buffer);
+            assert_eq!(copies(&device) - before, 3, "{name}: copied after the draw");
+            lay(&mut expected, &painted, 0, pitch);
+            assert!(
+                held(&buffer) == expected,
+                "{name}: the draw reached the buffer"
+            );
+            drop((target, buffer, queue));
+            device.release_block(cpu).expect("the buffer's block");
+        });
+    }
+
+    /// A covering triangle whose fragment shader writes its color and increments a counter.
+    fn tally_pipeline() -> Option<RenderPipelineDescriptor> {
+        let vertex = draw::library(&fixtures_dir().join("examples/heap_draws.ll"))?;
+        let fragment = draw::library(&engine_dir().join("resident_draws.ll"))?;
+        let cover = vertex
+            .function("cover_vertex")
+            .expect("the vertex function");
+        let tally = fragment
+            .function("rd_tally_fragment")
+            .expect("the fragment function");
+        let mut pipeline =
+            RenderPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(cover)));
+        pipeline.fragment = Some(StageSource::Function(FunctionDescriptor::new(tally)));
+        pipeline.color_attachments[0] =
+            Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+        Some(pipeline)
+    }
+
+    /// A draw that increments a separate buffer through an argument buffer leaves its color for
+    /// the next encoder's blit. A subsequent write to the attachment's backing bytes through a
+    /// second handle is visible to another blit of the same texture.
+    #[test]
+    fn every_device_keeps_a_copied_attachment_after_writing_an_unrelated_buffer() {
+        let Some(pipeline) = tally_pipeline() else {
+            return;
+        };
+
+        each_device(Label::OverAttachmentAndUnrelatedWrite, |name, _, device| {
+            let state = draw::state(name, &device, &pipeline);
+            let (cpu, buffer, target) = copied(name, &device, TextureUsage::RENDER_TARGET);
+            write(&buffer, &vec![0x5a; LEN as usize]);
+            let scratch = plain(name, &device, &texels(0));
+            let after_write = plain(name, &device, &texels(0));
+            let backing_alias = device
+                .new_buffer(cpu.id, 0, LEN, Some(0))
+                .expect("another handle for the attachment's backing bytes");
+            let mut buffers = draw::Buffers::new(&device);
+            let counter = buffers.of(&device, &[0; 4]);
+            assert_ne!(
+                buffer.block(),
+                counter.block(),
+                "{name}: separate allocation"
+            );
+
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut pass = draw::pass(&target, None);
+            pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            pass.color_attachments[0].store_action = crate::StoreAction::Store;
+            let mut encoder = command_buffer
+                .render_command_encoder(&pass)
+                .expect("a pass over the buffer");
+            encoder
+                .set_render_pipeline_state(&state)
+                .expect("a pipeline");
+            encoder
+                .use_resource(
+                    Resource::Buffer(&counter),
+                    ResourceUsage::READ | ResourceUsage::WRITE,
+                )
+                .expect("a declared counter access");
+            encoder
+                .set_fragment_bytes(&counter.gpu_address().to_le_bytes(), 0)
+                .expect("the argument buffer");
+            encoder
+                .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .expect("a draw into the copied attachment");
+            let fence = device.new_fence();
+            encoder.update_fence(&fence).expect("a fence update");
+            encoder.end_encoding();
+
+            let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
+            blit.wait_for_fence(&fence).expect("a fence wait");
+            let at = TexturePlace::default();
+            blit.copy_from_texture(&target, at, [WIDTH, HEIGHT, 1], &scratch, at)
+                .expect("a copy from the rendered image");
+            let render_observed = device.new_fence();
+            blit.update_fence(&render_observed).expect("a fence update");
+            blit.end_encoding();
+
+            let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
+            blit.wait_for_fence(&render_observed).expect("a fence wait");
+            let fill = 0x31;
+            blit.fill_buffer(&backing_alias, 0..LEN, fill)
+                .expect("a GPU write through the backing alias");
+            let backing_written = device.new_fence();
+            blit.update_fence(&backing_written).expect("a fence update");
+            blit.end_encoding();
+
+            let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
+            blit.wait_for_fence(&backing_written).expect("a fence wait");
+            blit.copy_from_texture(&target, at, [WIDTH, HEIGHT, 1], &after_write, at)
+                .expect("the same texture after the backing write");
+            blit.end_encoding();
+            draw::run(name, &command_buffer);
+
+            let tally = u32::from_le_bytes(held(&counter).try_into().expect("a four-byte tally"));
+            assert_eq!(tally, WIDTH * HEIGHT, "{name}: the indirect write ran");
+            let picked = image(name, &scratch);
+            assert_eq!(picked.len(), TEXELS, "{name}: complete attachment");
+            for (at, pixel) in picked.as_chunks::<4>().0.iter().enumerate() {
+                assert!(
+                    matches!(pixel, [255, 127 | 128, 0, 255]),
+                    "{name}: next encoder texel {at} is {pixel:?}"
+                );
+            }
+            assert!(
+                image(name, &after_write).iter().all(|&byte| byte == fill),
+                "{name}: the later blit reads the alias write"
+            );
+            assert!(
+                held(&buffer).iter().all(|&byte| byte == fill),
+                "{name}: a stale copy back did not overwrite the alias write"
+            );
+            drop((pass, target, buffer, backing_alias, queue));
+            device.release_block(cpu).expect("the buffer's block");
+        });
+    }
+
+    /// The left half of a copied attachment takes the draw's color. The same draw counts its
+    /// fragments in a texel outside the render area's 32-pixel store boundary, through a separate
+    /// buffer handle. The next encoder and the host see both writes.
+    #[test]
+    fn every_device_merges_a_partial_attachment_store_with_writes_outside_it() {
+        const WIDTH: u32 = 64;
+        const RENDER_WIDTH: u32 = 32;
+        const ROW: u64 = WIDTH as u64 * 4;
+        let Some(pipeline) = tally_pipeline() else {
+            return;
+        };
+
+        each_device(Label::OverPartialAttachmentStore, |name, _, device| {
+            let state = draw::state(name, &device, &pipeline);
+            let pitch = wider_pitch(&device, ROW);
+            let length = pitch * u64::from(HEIGHT);
+            let block = device
+                .take_block(MemoryClass::Shared, length)
+                .expect("a block");
+            let backing = device
+                .new_buffer(block.id, 0, length, None)
+                .expect("a buffer");
+            let counter_offset = u64::from(HEIGHT - 1) * pitch + ROW - 4;
+            let counter = device
+                .new_buffer(block.id, counter_offset, 4, None)
+                .expect("a handle over a texel outside the render area");
+            let mut expected = vec![0x5a; length as usize];
+            write(&backing, &expected);
+            write(&counter, &[0; 4]);
+
+            let index = 4096;
+            device
+                .grant_indices(IndexClass::Texture, index, 1)
+                .expect("a grant");
+            let mut descriptor =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
+            descriptor.usage = TextureUsage::RENDER_TARGET;
+            let target = backing
+                .new_texture(&descriptor, Some(index), 0, pitch)
+                .expect("the copied attachment");
+            assert!(target.copied_over().is_some(), "{name}: a separate image");
+            descriptor.storage_mode = StorageMode::Shared;
+            let scratch = device
+                .new_texture_for_views(&descriptor)
+                .expect("a blit destination");
+
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut pass = draw::pass(&target, None);
+            pass.render_target_width = RENDER_WIDTH;
+            pass.color_attachments[0].load_action = crate::LoadAction::Load;
+            pass.color_attachments[0].store_action = crate::StoreAction::Store;
+            let mut render = command_buffer
+                .render_command_encoder(&pass)
+                .expect("a render pass");
+            render
+                .set_render_pipeline_state(&state)
+                .expect("a pipeline");
+            render
+                .use_resource(
+                    Resource::Buffer(&counter),
+                    ResourceUsage::READ | ResourceUsage::WRITE,
+                )
+                .expect("the counter is resident");
+            render
+                .set_fragment_bytes(&counter.gpu_address().to_le_bytes(), 0)
+                .expect("the argument buffer");
+            render
+                .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .expect("the draw");
+            let fence = device.new_fence();
+            render.update_fence(&fence).expect("a fence update");
+            render.end_encoding();
+
+            let size = [WIDTH, HEIGHT, 1];
+            let mut blit = command_buffer
+                .blit_command_encoder()
+                .expect("a blit encoder");
+            blit.wait_for_fence(&fence).expect("a fence wait");
+            let at = TexturePlace::default();
+            blit.copy_from_texture(&target, at, size, &scratch, at)
+                .expect("the whole attachment");
+            blit.end_encoding();
+            draw::run(name, &command_buffer);
+
+            let tally_bytes = (RENDER_WIDTH * HEIGHT).to_le_bytes();
+            let counter_offset = counter_offset as usize;
+            expected[counter_offset..counter_offset + 4].copy_from_slice(&tally_bytes);
+            let mut pixels = vec![0; (ROW * u64::from(HEIGHT)) as usize];
+            let whole = Region {
+                origin: [0; 3],
+                size,
+            };
+            scratch
+                .image_bytes(&mut pixels, ROW, whole, 0, 0)
+                .expect("the blitted image");
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    let pixel_at = (u64::from(y) * ROW + 4 * u64::from(x)) as usize;
+                    let backing_at = (u64::from(y) * pitch + 4 * u64::from(x)) as usize;
+                    let pixel = &pixels[pixel_at..pixel_at + 4];
+                    let bytes = &mut expected[backing_at..backing_at + 4];
+                    if x < RENDER_WIDTH {
+                        assert!(
+                            matches!(pixel, [255, 127 | 128, 0, 255]),
+                            "{name}: rendered texel ({x}, {y}) is {pixel:?}"
+                        );
+                        bytes.copy_from_slice(pixel);
+                    } else {
+                        assert_eq!(pixel, &*bytes, "{name}: texel ({x}, {y}) outside the store");
+                    }
+                }
+            }
+            assert!(
+                held(&backing) == expected,
+                "{name}: backing texels and row padding"
+            );
+            drop((pass, target, backing, counter, queue));
+            device.release_block(block).expect("the backing block");
+        });
+    }
+
     /// User-space instructions a draw and a dispatch that bind no texture over a buffer in an
     /// image of their own, in a command buffer that keeps none of them and in one that keeps 512,
     /// bound once and unbound before the draws, the textures alive in both: equal within a
@@ -1634,7 +1994,7 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             (device.grant_indices(IndexClass::Texture, 4096, KEPT)).expect("a grant");
             let mut sd = descriptor();
-            sd.usage = TextureUsage::SHADER_READ;
+            sd.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
             let pitch = pitch(&device);
             let kept: Vec<Texture> = (0..KEPT)
                 .map(|at| {

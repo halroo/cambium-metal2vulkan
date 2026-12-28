@@ -799,14 +799,19 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
             );
         }
         let color = vk::ImageSubresource {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
+            aspect_mask: texture.buffer_plane_aspect(),
             mip_level: 0,
             array_layer: 0,
         };
         // SAFETY: the texture's image, linear, of one level and layer of a colour format.
         let layout = unsafe { (core.device).get_image_subresource_layout(texture.image(), color) };
+        let tiling = if color.aspect_mask == vk::ImageAspectFlags::MEMORY_PLANE_0_EXT {
+            "explicit"
+        } else {
+            "native"
+        };
         format!(
-            "in place, row pitch {} offset {} size {}",
+            "in place, {tiling} row pitch {} offset {} size {}",
             layout.row_pitch, layout.offset, layout.size
         )
     }

@@ -39,8 +39,9 @@
 //! from the function type, a constant's from its `SETTYPE`, a global's or function's a pointer
 //! to the object it addresses, an instruction's as the reader's `ResTypeID` gives it
 //! (`llvm/lib/Bitcode/Reader/BitcodeReader.cpp` at `llvmorg-23.1.2`), and the record's type is
-//! that id's contained type. The same spellings of `alloca` and `load atomic`, and the older
-//! `STORE_OLD` and `GEP_OLD` (a GEP that is not inbounds), stay refused.
+//! that id's contained type. An old `alloca` takes its element from the typed pointer named by
+//! its record. A type-less `load atomic`, `STORE_OLD` and `GEP_OLD` (a GEP that is not inbounds)
+//! stay refused.
 //!
 //! # Calls
 //!
@@ -1139,9 +1140,7 @@ impl FnDecoder {
                 let opty = bc_ty(s, cx, r.next(s)?)?;
                 let count = self.absolute(s, cx, r.next(s)?, opty)?;
                 let rec = r.next(s)?;
-                if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0
-                    || rec & ALLOCA_EXPLICIT_TYPE == 0
-                {
+                if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0 {
                     return Err(s.unsupported(Feature::Instruction { code }));
                 }
                 let upper = rec >> ALLOCA_ALIGN_UPPER_SHIFT;
@@ -1149,6 +1148,17 @@ impl FnDecoder {
                     return Err(bad());
                 }
                 let align = align((rec & ALLOCA_ALIGN_LOWER) | (upper << 5)).ok_or_else(bad)?;
+                // Old writers name the pointer, not the element. Keep the element's bitcode
+                // id for the result's virtual pointer type, even when the IR erases pointees.
+                let ty_raw = if rec & ALLOCA_EXPLICIT_TYPE == 0 {
+                    u64::from(
+                        cx.bc_types
+                            .pointee(ty_raw)
+                            .ok_or_else(|| s.err(BitcodeError::BadType))?,
+                    )
+                } else {
+                    ty_raw
+                };
                 let ty = bc_ty(s, cx, ty_raw)?;
                 let raw_space = match r.opt() {
                     Some(sp) => u32::try_from(sp).map_err(|_| bad())?,

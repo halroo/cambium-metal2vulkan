@@ -2922,7 +2922,10 @@ fn analyze_one(r: &Request<'_>, p: &DeviceProfile, m: &mut Meter) -> Result<Anal
     // A partial threadgroups variant runs a direct `dispatchThreads`, whose invocations past the
     // grid it walks: none of the other forms. It is refused first, so the variant asked with
     // another form is refused as itself.
-    if inputs.partial_threadgroups && (inputs.flat_grid || inputs.folded_groups) {
+    if (inputs.partial_threadgroups || inputs.indirect_threadgroups)
+        && (inputs.flat_grid || inputs.folded_groups)
+        || inputs.indirect_threadgroups && inputs.partial_threadgroups
+    {
         let other_form = crate::error::PartialThreadgroupsCause::OtherForm;
         return Err(Unsupported::partial_threadgroups(other_form).into());
     }

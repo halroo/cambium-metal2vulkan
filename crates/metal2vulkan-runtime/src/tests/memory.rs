@@ -136,6 +136,7 @@ fn the_idle_clock_is_due_once_the_idle_age_and_the_idle_events_have_passed() {
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
+    use crate::buffer::BufferObject;
     use crate::device::lock;
     use crate::memory::Internal;
     use crate::memory::{IDLE_AGE_NANOS, IDLE_EVENTS};
@@ -551,6 +552,52 @@ mod on_device {
             print_gauges_at_drop(Label::Buffer2Gib, gauges);
             assert_eq!(gauges, Gauges::default(), "{name}: gauges after teardown");
             println!("memory: {name}: a buffer of 2 GiB made, 2 GiB and a byte refused");
+        }
+    }
+
+    /// A slice and a nested slice identify the same bytes as their root's buffer, even when the
+    /// root starts partway through a pool allocation. Texture-copy tracking uses these spans.
+    #[test]
+    fn every_device_tracks_nested_slices_in_root_block_coordinates() {
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(
+            !devices.is_empty(),
+            "the loader lists no device of this cfg's kind"
+        );
+        for (name, physical) in &devices {
+            let hook = Arc::new(Hook::default());
+            let device = device_with(&hook, physical, name);
+            let step = device.core().ring.align().max(crate::memory::GRANULE);
+            let prefix = device
+                .take_block(MemoryClass::Shared, step)
+                .expect("a prefix keeping the allocation's first bytes occupied");
+            let root = device
+                .take_block(MemoryClass::Shared, 4 * step)
+                .expect("a root block inside the allocation");
+            assert_eq!(root.allocation, prefix.allocation, "{name}");
+            assert!(root.offset > 0, "{name}: a nonzero allocation offset");
+            let slice = root.slice(step, 3 * step, None).expect("a slice");
+            let nested = slice.slice(step, step, None).expect("a nested slice");
+            let through_root = device
+                .new_buffer(root.id, 2 * step, step, None)
+                .expect("a buffer through the root");
+            let through_slice = device
+                .new_buffer(slice.id, step, step, None)
+                .expect("a buffer through the slice");
+            let through_nested = device
+                .new_buffer(nested.id, 0, step, None)
+                .expect("a buffer through the nested slice");
+            let expected = crate::over::Span {
+                block: root.id,
+                start: 2 * step,
+                end: 3 * step,
+            };
+            for buffer in [&through_root, &through_slice, &through_nested] {
+                assert_eq!(buffer.gpu_address(), through_root.gpu_address(), "{name}");
+                assert_eq!(buffer.contents(), through_root.contents(), "{name}");
+                assert_eq!(buffer.span(), expected, "{name}: the same aliased bytes");
+            }
         }
     }
 

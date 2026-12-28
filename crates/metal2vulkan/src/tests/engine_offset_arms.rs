@@ -29,8 +29,8 @@ use crate::lower::select::LowerInputs;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
-    compile, compile_with, description, engine_dir, link_and_validate, llvm_assemble, profile,
-    AssembleError,
+    compile, compile_with, description, engine_dir, link_and_validate, link_standalone,
+    llvm_assemble, profile, AssembleError,
 };
 
 const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
@@ -587,3 +587,232 @@ fn a_fragment_takes_its_derivatives_before_the_arms() {
         }
     }
 }
+
+/// Offsets built through `freeze`, `extractelement` + `insertelement`, `select` (with a constant
+/// condition or identical arms), and uniform-constant `phi` nodes fold to `ConstOffset` (or drop
+/// when zero) on profiles without `maintenance8` without emitting an empty `OpSwitch` or counting
+/// toward `OFFSET_ARMS_PER_FUNCTION`.
+#[test]
+fn folded_freeze_extract_select_and_phi_offsets_take_no_arms() {
+    let body = format!(
+        r#"@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 {MIPMAPPED_WORDS}, i64 0], align 8
+
+define void @k(ptr addrspace(1) %t, ptr addrspace(1) %out, i32 %tid) {{
+entry:
+  %c = icmp eq i32 %tid, 0
+  br i1 %c, label %left, label %right
+left:
+  %zl = freeze <2 x i32> zeroinitializer
+  br label %join
+right:
+  %zr = select i1 %c, <2 x i32> zeroinitializer, <2 x i32> zeroinitializer
+  br label %join
+join:
+  %zp = phi <2 x i32> [ %zl, %left ], [ %zr, %right ]
+  %src = freeze <2 x i32> <i32 2, i32 -3>
+  %ex0 = extractelement <2 x i32> %src, i64 0
+  %ex1 = extractelement <2 x i32> %src, i64 1
+  %ins0 = insertelement <2 x i32> poison, i32 %ex0, i64 0
+  %ins1 = insertelement <2 x i32> %ins0, i32 %ex1, i64 1
+  %selc = select i1 true, <2 x i32> %ins1, <2 x i32> <i32 5, i32 5>
+  %sela = select i1 %c, <2 x i32> %selc, <2 x i32> <i32 2, i32 -3>
+  %r0 = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) @__air_sampler_state, <2 x float> <float 5.000000e-01, float 5.000000e-01>, i1 true, <2 x i32> %zp, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %r1 = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) @__air_sampler_state, <2 x float> <float 5.000000e-01, float 5.000000e-01>, i1 true, <2 x i32> %sela, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %r2 = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) @__air_sampler_state, <2 x float> <float 2.500000e-01, float 2.500000e-01>, i1 true, <2 x i32> %sela, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %r3 = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) @__air_sampler_state, <2 x float> <float 7.500000e-01, float 7.500000e-01>, i1 true, <2 x i32> %sela, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %v0 = extractvalue {{ <4 x float>, i8 }} %r0, 0
+  %v1 = extractvalue {{ <4 x float>, i8 }} %r1, 0
+  %v2 = extractvalue {{ <4 x float>, i8 }} %r2, 0
+  %v3 = extractvalue {{ <4 x float>, i8 }} %r3, 0
+  %sum01 = fadd <4 x float> %v0, %v1
+  %sum23 = fadd <4 x float> %v2, %v3
+  %sum = fadd <4 x float> %sum01, %sum23
+  %i = zext i32 %tid to i64
+  %q = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %i
+  store <4 x float> %sum, ptr addrspace(1) %q, align 16
+  ret void
+}}
+
+declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.kernel = !{{!0}}
+!air.sampler_states = !{{!7}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !5, !6}}
+!3 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}}
+!5 = !{{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}}
+!6 = !{{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
+!7 = !{{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}}
+"#
+    );
+    let Some(bc) = assemble("folded_offsets", &body) else {
+        return;
+    };
+    for (name, p) in armed_profiles() {
+        let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (_, words) = link_standalone(&a, &p).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if let Err(err) = crate::spirv::testing::check_words_l3(&words, &a.requirements, &p) {
+            assert!(
+                matches!(err, crate::spirv::testing::L3Failure::Tooling(_)),
+                "{name}: L3 rejected the module: {err}"
+            );
+        }
+        assert!(!has_offset_operand(&words), "{name}: unexpected Offset");
+        assert!(
+            !insts(&words).iter().any(|(o, _)| *o == OP_SWITCH),
+            "{name}: unexpected OpSwitch"
+        );
+        assert_eq!(
+            with_operand(&words, OP_IMAGE_SAMPLE_EXPLICIT_LOD, 5, CONST_OFFSET),
+            3,
+            "{name}: expected 3 nonzero ConstOffset samples and 1 zero-dropped sample"
+        );
+    }
+}
+
+/// A Gen9 Venus-shaped profile (`ApiVersion::V1_3`, no `pipelineRobustness`, no `maintenance8`,
+/// no `shaderMaximalReconvergence`, no `shaderSubgroupUniformControlFlow`, and non-`R32` formats
+/// lacking `STORAGE_READ_WITHOUT_FORMAT`) never triggers `Error::Internal` on slot+heap-sampler
+/// EEVEE-style kernels or on any public engine fixture.
+#[test]
+fn venus_gen9_profile_never_triggers_internal_build_error() {
+    use crate::device::requirements::{ApiVersion, VkExtension};
+    use crate::vk;
+
+    let mut desc = description("intel-irisxe-anv").expect("intel-irisxe-anv");
+    desc.api_version = ApiVersion::V1_3;
+    for f in [
+        VkFeature::PipelineRobustness,
+        VkFeature::Maintenance8,
+        VkFeature::ShaderQuadControl,
+        VkFeature::ShaderMaximalReconvergence,
+        VkFeature::ShaderSubgroupUniformControlFlow,
+        VkFeature::ComputeDerivativeGroupQuads,
+        VkFeature::ComputeDerivativeGroupLinear,
+    ] {
+        desc.features.remove(&f);
+    }
+    for ext in [
+        VkExtension::ExtPipelineRobustness,
+        VkExtension::KhrMaintenance8,
+        VkExtension::KhrShaderQuadControl,
+        VkExtension::KhrShaderMaximalReconvergence,
+        VkExtension::KhrShaderSubgroupUniformControlFlow,
+        VkExtension::KhrComputeShaderDerivatives,
+    ] {
+        desc.extensions.remove(&ext);
+    }
+    for fmt in [
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::Format::B10G11R11_UFLOAT_PACK32,
+    ] {
+        if let Some(props) = desc.formats.formats.get_mut(&fmt) {
+            props.optimal_tiling = props
+                .optimal_tiling
+                .difference(vk::FormatFeatureFlags2::STORAGE_READ_WITHOUT_FORMAT);
+        }
+    }
+    desc.limits.max_push_constants_size = 128;
+    let venus_dev = Device::from_queries(desc).expect("venus gen9 device");
+    let venus = venus_dev.profile().clone();
+    assert!(!venus.binds_kernel_buffers());
+    assert!(!venus.images().dynamic_sample_offset);
+    assert!(venus.storage_reads_by_format_bits());
+
+    let eevee_like = format!(
+        r#"@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 {NEAREST_WORDS}, i64 0], align 8
+
+define void @compute_function_entry(ptr addrspace(2) %ab, ptr addrspace(1) %tiles, ptr addrspace(1) %tx0, ptr addrspace(1) %tx1, ptr addrspace(1) %img_in, ptr addrspace(1) %img_out, <2 x i32> %gid) {{
+entry:
+  %w = call i32 @air.get_width_texture_2d(ptr addrspace(1) %tx0, i32 0)
+  %h = call i32 @air.get_height_texture_2d(ptr addrspace(1) %tx0, i32 0)
+  %iw = call i32 @air.get_width_texture_2d(ptr addrspace(1) %img_in, i32 0)
+  %ih = call i32 @air.get_height_texture_2d(ptr addrspace(1) %img_in, i32 0)
+  %ps = getelementptr inbounds i8, ptr addrspace(2) %ab, i64 0
+  %hs = load ptr addrspace(2), ptr addrspace(2) %ps, align 8
+  %gx = extractelement <2 x i32> %gid, i64 0
+  %idx = zext i32 %gx to i64
+  %tp = getelementptr inbounds i32, ptr addrspace(1) %tiles, i64 %idx
+  %tile = load i32, ptr addrspace(1) %tp, align 4
+  %zofs = freeze <2 x i32> zeroinitializer
+  %s0 = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %tx0, ptr addrspace(2) %hs, <2 x float> <float 5.000000e-01, float 5.000000e-01>, i1 true, <2 x i32> %zofs, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %s1 = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %tx1, ptr addrspace(2) @__air_sampler_state, <2 x float> <float 5.000000e-01, float 5.000000e-01>, i1 true, <2 x i32> %zofs, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %rs = call ptr addrspace(2) @air.get_read_sampler()
+  %rd = call {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1) %img_in, ptr addrspace(2) %rs, <2 x i32> %gid, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %v0 = extractvalue {{ <4 x float>, i8 }} %s0, 0
+  %v1 = extractvalue {{ <4 x float>, i8 }} %s1, 0
+  %vr = extractvalue {{ <4 x float>, i8 }} %rd, 0
+  %sum0 = fadd <4 x float> %v0, %v1
+  %sum1 = fadd <4 x float> %sum0, %vr
+  %tw = add i32 %w, %h
+  %ti = add i32 %iw, %ih
+  %tt = add i32 %tw, %ti
+  %tta = add i32 %tt, %tile
+  %tf = sitofp i32 %tta to float
+  %out = insertelement <4 x float> %sum1, float %tf, i64 3
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %img_out, <2 x i32> %gid, <4 x float> %out, i32 0, i32 1)
+  ret void
+}}
+
+declare ptr addrspace(2) @air.get_read_sampler()
+declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
+declare i32 @air.get_height_texture_2d(ptr addrspace(1), i32)
+declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32, i32)
+
+!air.kernel = !{{!0}}
+!air.sampler_states = !{{!20}}
+!0 = !{{ptr @compute_function_entry, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !6, !7, !8, !9, !10, !11}}
+!3 = !{{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !4, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"AB", !"air.arg_name", !"ab"}}
+!4 = !{{i32 0, i32 8, i32 0, !"sampler", !"hs", !"air.indirect_argument", !5}}
+!5 = !{{i32 0, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"hs"}}
+!6 = !{{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"tiles"}}
+!7 = !{{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"tx0"}}
+!8 = !{{i32 3, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"tx1"}}
+!9 = !{{i32 4, !"air.texture", !"air.location_index", i32 2, i32 1, !"air.read_write", !"air.arg_type_name", !"texture2d<float, read_write>", !"air.arg_name", !"img_in"}}
+!10 = !{{i32 5, !"air.texture", !"air.location_index", i32 3, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, write>", !"air.arg_name", !"img_out"}}
+!11 = !{{i32 6, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"gid"}}
+!20 = !{{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}}
+"#
+    );
+    if let Some(bc) = assemble("eevee_venus_gen9", &eevee_like) {
+        use crate::budget::Budget;
+        use crate::library::Library;
+        use crate::pipeline::{
+            ComputePipelineDescriptor, FunctionDescriptor, LoweringInputs, StageSource,
+        };
+
+        let lib = Library::from_air(&bc).expect("eevee_like air library");
+        let func = lib
+            .function("compute_function_entry")
+            .expect("compute_function_entry");
+        let fd = FunctionDescriptor::new(func);
+        let mut inputs = LoweringInputs::new();
+        inputs.texture_extents = true;
+        let budget = Budget::standard();
+        let compiled = venus_dev
+            .compile_function(&fd, &inputs, &budget)
+            .unwrap_or_else(|e| panic!("venus eevee_like compile_function: {e:?}"));
+        let cpd = ComputePipelineDescriptor::new(StageSource::Compiled(compiled.clone()));
+        let _pipeline = venus_dev
+            .compile_compute_pipeline(&cpd, &budget)
+            .unwrap_or_else(|e| panic!("venus eevee_like compile_compute_pipeline: {e:?}"));
+
+        let a = compiled.artifact();
+        let (_, words) =
+            link_standalone(a, &venus).unwrap_or_else(|e| panic!("venus eevee_like link: {e}"));
+        if let Err(err) = crate::spirv::testing::check_words_l3(&words, &a.requirements, &venus) {
+            assert!(
+                matches!(err, crate::spirv::testing::L3Failure::Tooling(_)),
+                "venus eevee_like L3: {err}"
+            );
+        }
+    }
+}
+
+

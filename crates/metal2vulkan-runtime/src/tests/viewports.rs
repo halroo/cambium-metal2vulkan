@@ -91,6 +91,20 @@ mod on_device {
                 height: u64::from(half),
                 ..whole
             };
+            // A bad second viewport cannot replace the first viewport or its pixel bounds.
+            let bad = Viewport {
+                znear: f64::INFINITY,
+                ..columns(half, half)
+            };
+            assert!(matches!(
+                encoder.set_viewports(&[columns(0, 0), bad]),
+                Err(Error::Refused(crate::Refusal::ViewportNotFinite))
+            ));
+            // A single empty scissor applies to both viewports. Changing only the scissors
+            // must restore coverage even if the next call repeats the same rectangles.
+            encoder.set_scissor_rect(ScissorRect { width: 0, ..whole });
+            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 3, 0));
+            draw(encoder.set_scissor_rects(&[whole, top]));
             draw(encoder.set_scissor_rects(&[whole, top]));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 3, 0));
             encoder.end_encoding();

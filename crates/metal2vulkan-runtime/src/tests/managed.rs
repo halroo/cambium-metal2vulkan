@@ -2120,8 +2120,8 @@ pub(crate) mod on_device {
     /// The texels of the texture over a Managed buffer the tests below read, RGBA8Unorm.
     const OVER_TEXELS: [u32; 2] = [16, 4];
     const OVER_ROW: u64 = 64;
-    /// A texel past the row: no device lays a linear image's rows there, so the texture is an
-    /// image of its own.
+    /// A texel past the row. Use a render target to keep attachment reads on the copy path
+    /// even where the device accepts explicit rows over Shared memory.
     const OVER_PITCH: u64 = OVER_ROW + 4;
     const OVER_LEN: u64 = 512;
 
@@ -2163,7 +2163,7 @@ pub(crate) mod on_device {
             OVER_TEXELS[0],
             OVER_TEXELS[1],
         );
-        d.usage = TextureUsage::SHADER_READ;
+        d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
         let texture = (buffer.new_texture(&d, Some(first), 0, OVER_PITCH))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         let (two, own, entry) = (

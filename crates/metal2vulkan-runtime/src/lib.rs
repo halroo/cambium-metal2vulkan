@@ -1,7 +1,7 @@
 //! The Metal API on Vulkan, with one path for every device.
 //!
 //! Every difference between devices comes from a Vulkan query: a feature, a property, a format, a
-//! limit or a memory type. The crate holds no vendor, device or driver identity, no environment
+//! limit or a memory type. The render path holds no vendor, device or driver identity, no environment
 //! gate and no runtime policy switch; `tests::one_path` enforces this over its sources.
 //!
 //! It builds only on `metal2vulkan`'s public API, as a separate crate must.
@@ -27,6 +27,8 @@ mod d3d11;
 mod depth_stencil;
 mod device;
 mod dgc;
+mod display_capture;
+pub mod display_trace;
 mod driver_bugs;
 mod encoder;
 mod error;
@@ -56,6 +58,7 @@ mod pipeline;
 mod pixel_format_info;
 mod places;
 mod positions;
+mod presets;
 mod queue;
 mod readback;
 mod reaper;
@@ -102,7 +105,7 @@ pub use error::{
     TextureBytesCause, TextureFormatCause, TextureViewKind, TwoPlaneGap, WorkGroupLimit,
     YCbCrPlanesGap,
 };
-pub use event::{Event, SharedEvent};
+pub use event::{Event, EventSignalVisibility, SharedEvent, SharedEventTimeline, WeakSharedEvent};
 pub use export::{Export, ExportHandle};
 pub use extension::{ConsumerFeature, DeviceExtension};
 pub use fault::{
@@ -174,10 +177,10 @@ pub use pass::{
 pub use pipeline::{ComputePipelineState, DispatchVariant};
 pub use pixel_format_info::{PixelFormatInfo, TextureLevelInfo, TextureLevelQuery};
 pub use positions::SamplePosition;
-pub use queue::CommandQueue;
+pub use queue::{CommandQueue, LogicalPartEnd, LogicalParts};
 pub use render::RenderPipelineState;
 pub use render_encoder::{
-    IndexBuffer, PatchIndexBuffers, RenderCommandEncoder, ScissorRect, Viewport,
+    IndexBuffer, PatchIndexBuffers, RenderCommandEncoder, ScissorRect, VertexDraws, Viewport,
     VisibilityResultMode,
 };
 pub use sampler::SamplerState;

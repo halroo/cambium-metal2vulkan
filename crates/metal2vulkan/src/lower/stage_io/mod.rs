@@ -368,6 +368,8 @@ pub struct AlphaTest {
 /// The stage-IO part of the per-function plan (`select::FamilyPlans`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StageIoPlan {
+    /// The slot and InstanceIndex input chosen for draw-word addressing.
+    pub draw_word: Option<(crate::pipeline::sym::SlotRef, usize)>,
     /// Every interface object, in declaration order.
     pub objects: Vec<IoObject>,
     /// Every used stage-IO parameter.
@@ -390,6 +392,8 @@ pub struct StageIoPlan {
     /// object, where it returns one, which an invocation outside the range stores outside every
     /// clip volume before it returns.
     pub indirect_range: Option<Option<usize>>,
+    /// Draw index, vertex and base vertex for inherited indirect draws.
+    pub command_inputs: Option<[usize; 3]>,
     /// The color outputs a fragment function compiled under `LoweringInputs::zeroed_colors`
     /// stores zero to at every return, one per such color.
     pub zeroed: Vec<Link>,
@@ -918,6 +922,46 @@ pub(crate) fn uniform_varyings(
     Ok(out)
 }
 
+/// Only an address-only vertex push block can eliminate all writes on an offset
+/// change. Leave attribute fetch, tessellation and instance semantics untouched.
+pub fn plan_draw_word(cx: &mut SelectCx<'_>) {
+    use crate::pipeline::stage_io::StageBuiltin;
+    use crate::pipeline::sym::SlotClass;
+    if !cx.inputs.draw_buffer_word
+        || cx.stage != Stage::Vertex
+        || !cx.profile.fields().draw_parameters
+        || cx.families.tessellation.eval.is_some()
+        || cx.push.len() != 1
+        || crate::lower::push::base(cx) != 0
+    {
+        return;
+    }
+    let Some(&PushField::SlotGuestBase(slot)) = cx.push.first() else {
+        return;
+    };
+    let sp = &mut cx.families.stage_io;
+    if slot.class != SlotClass::Buffer
+        || !sp.interface.inputs.is_empty()
+        || !sp.interface.pulled.is_empty()
+        || sp
+            .interface
+            .builtins
+            .iter()
+            .any(|b| matches!(b, StageBuiltin::BaseInstance | StageBuiltin::InstanceIndex))
+    {
+        return;
+    }
+    let object = plan::builtin(
+        sp,
+        crate::spv::BuiltIn::InstanceIndex,
+        IoDir::Input,
+        Shape::U32,
+        StageBuiltin::InstanceIndex,
+    );
+    sp.draw_word = Some((slot, object));
+    cx.push.insert(PushField::DrawBufferStride(slot));
+}
+
 /// Complete the stage-IO plan once every instruction and parameter is selected: the per-stage
 /// interface limits.
 pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
@@ -1193,6 +1237,13 @@ fn indirect_range(
     let range = cx.push_field(fb, PushField::IndirectRange)?;
     let sequence = cx.push_field(fb, PushField::IndirectSequence)?;
     let base = cx.push_field(fb, PushField::IndirectBase)?;
+    let (range, sequence, records) = match cx.plan.families.stage_io.command_inputs {
+        Some([draw, ..]) => {
+            let id = fetch::load_builtin(cx, fb, draw)?;
+            inherited::arguments(fb, range, sequence, id)?
+        }
+        None => (range, sequence, crate::memory::roots::k64(fb, 0)?),
+    };
     let command = fb.binary(BinOp::IAdd, sequence, base)?;
     let u32_ = fb.module().ty(SType::Int {
         width: 32,
@@ -1210,6 +1261,8 @@ fn indirect_range(
     let length = fb.load(at, read)?;
     let into = fb.binary(BinOp::ISub, command, location)?;
     let outside = fb.binary(BinOp::UGreaterThanEqual, into, length)?;
+    let before = fb.binary(BinOp::ULessThan, command, location)?;
+    let outside = fb.binary(BinOp::LogicalOr, before, outside)?;
     let position = match position {
         Some(object) => Some(global(cx, object)?),
         None => None,
@@ -1235,7 +1288,28 @@ fn indirect_range(
         Ok(ArmEnd::Exits)
     });
     fb.if_(&mut (), outside, leave, None)?;
+    if let Some([_, vertex, base]) = cx.plan.families.stage_io.command_inputs {
+        let vertex = fetch::load_builtin(cx, fb, vertex)?;
+        let base = fetch::load_builtin(cx, fb, base)?;
+        cx.indirect_vertex = Some(inherited::vertex(fb, records, command, vertex, base)?);
+    }
     Ok(())
+}
+
+mod inherited;
+
+/// A command's logical vertex and base replace the hardware values both for
+/// shader builtins and for attributes fetched by the vertex function.
+fn indirect_builtin(cx: &EmitCx<'_>, index: usize) -> Option<SValue> {
+    let [_, vertex, base] = cx.plan.families.stage_io.command_inputs?;
+    let [v, b] = cx.indirect_vertex?;
+    if index == vertex {
+        Some(v)
+    } else if index == base {
+        Some(b)
+    } else {
+        None
+    }
 }
 
 /// Fetch every pulled attribute at entry, after [`emit_draw_entry`] found what the invocation
@@ -1363,6 +1437,9 @@ pub fn param_value(
         }
         None => return Err(cx.fail(format!("parameter {} has no stage-IO value", b.param))),
     };
+    if let Some(x) = indirect_builtin(cx, link.object) {
+        return to_lowered(cx, fb, &link, x);
+    }
     let x = match link.place {
         Place::Element0 if is_coverage_input(cx, link.object) => coverage_in(cx, fb, link.object)?,
         _ => {

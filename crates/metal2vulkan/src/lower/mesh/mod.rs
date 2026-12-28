@@ -464,7 +464,7 @@ pub fn check_payload(cx: &SelectCx<'_>, size: u64) -> Result<(), Error> {
 pub fn plan_partial_groups(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     match cx.stage {
         Stage::Object | Stage::Mesh => {}
-        Stage::Kernel if cx.inputs.partial_threadgroups => {
+        Stage::Kernel if cx.inputs.partial_threadgroups || cx.inputs.indirect_threadgroups => {
             let cause = if crate::lower::access::tile::is_tile(cx) {
                 Some(PartialThreadgroupsCause::TileFunction)
             } else if cx.families.barrier.compute_derivatives {

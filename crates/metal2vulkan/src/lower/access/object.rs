@@ -11,8 +11,8 @@
 //! (`ArgumentBufferObjects`, `pointer::select`), so no other instruction observes the word.
 //!
 //! **Encoder operations** ([`select`]). This module lowers none. Under the identity domains the
-//! operations `icb` lowers (a render command's buffer setters, its indexed triangle draw and a
-//! reset) are selected there, before this module; every other encoder operation is
+//! draw, dispatch and reset operations supported by `icb` are selected there before this module.
+//! Every other encoder operation is
 //! `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`, and one whose command is not an
 //! object word is `Unsupported{ArgumentBufferObjects, NotImplemented}`.
 

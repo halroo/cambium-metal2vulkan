@@ -102,6 +102,7 @@ mod serde_round_trips {
             amplification_draws: Some(AmplificationDraws::new(true, false)),
             folded_groups: true,
             partial_threadgroups: true,
+            indirect_threadgroups: true,
             extended_range: BTreeMap::from([(
                 slot(Stage::Kernel, SlotClass::Texture, 5),
                 crate::metal::format::ExtendedRange::Bgra10 { srgb: true },
@@ -147,6 +148,8 @@ mod serde_round_trips {
             },
         );
         round_trip(&LoweringInputs {
+            draw_buffer_word: true,
+            texture_extents: true,
             vertex_fetch: Some(VertexFetchProjection { attributes }),
             storage_images: BTreeMap::new(),
             emulated_simdgroups: true,
@@ -218,6 +221,7 @@ mod serde_round_trips {
             absent_varyings: BTreeSet::from([VaryingKey::user(b"generated(5colorDv4_f)")]),
             folded_groups: true,
             partial_threadgroups: true,
+            indirect_threadgroups: true,
             extended_range: BTreeMap::from([(
                 slot(Stage::Fragment, SlotClass::Texture, 2),
                 crate::metal::format::ExtendedRange::Bgr10 { srgb: false },

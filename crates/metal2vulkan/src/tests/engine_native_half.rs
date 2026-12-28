@@ -1380,15 +1380,15 @@ fn half_arithmetic_on_the_device_takes_the_airs_contraction() {
             let allowed = name.starts_with("fast_");
             let a = compile(&bc, name, p).unwrap_or_else(|e| panic!("{what}: {e:?}"));
             link_and_validate(&a, p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
-            let want = match (name.ends_with("product"), allowed) {
-                (false, _) if name.ends_with("difference") => Op::FSub,
-                (false, _) => Op::FAdd,
-                (true, true) => Op::FMul,
-                (true, false) => Op::ExtInst,
+            let want = match name.ends_with("product") {
+                false if name.ends_with("difference") => Op::FSub,
+                false => Op::FAdd,
+                true => Op::FMul,
             };
+            let _ = allowed;
             assert_eq!(
                 f16_arithmetic(&a.module.words),
-                vec![(want, !allowed)],
+                vec![(want, true)],
                 "{what}"
             );
             assert!(

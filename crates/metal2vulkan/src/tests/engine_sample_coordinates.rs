@@ -607,7 +607,7 @@ fn a_cube_direction_reaches_the_device_as_given() {
     }
 }
 
-/// A kernel that samples texture slot 0 (`texture2d<float>`) at `float2` buffer 0's lane `tid`
+/// A kernel that, for nonzero thread IDs, samples texture slot 0 (`texture2d<float>`) at `float2` buffer 0's lane `tid`
 /// and at twice it, and gathers it there, through the runtime `[[sampler(0)]]`, storing the sum to
 /// `float4` buffer 1.
 fn pair_kernel() -> String {
@@ -616,6 +616,9 @@ fn pair_kernel() -> String {
     };
     format!(
         r#"define void @k(ptr addrspace(1) %t, ptr addrspace(1) %c, ptr addrspace(1) %out, ptr addrspace(2) %s, i32 %tid) {{
+  %active = icmp ne i32 %tid, 0
+  br i1 %active, label %sample, label %done
+sample:
   %i = zext i32 %tid to i64
   %p = getelementptr inbounds <2 x float>, ptr addrspace(1) %c, i64 %i
   %uv = load <2 x float>, ptr addrspace(1) %p, align 8
@@ -630,6 +633,8 @@ fn pair_kernel() -> String {
   %b = fadd <4 x float> %a, %v2
   %q = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %i
   store <4 x float> %b, ptr addrspace(1) %q, align 16
+  br label %done
+done:
   ret void
 }}
 
@@ -652,12 +657,13 @@ declare {{ <4 x float>, i8 }} @air.gather_texture_2d.v4f32(ptr addrspace(1), ptr
 }
 
 /// A texture slot's pixel-coordinate factor through a runtime sampler slot is made once per pair,
-/// in the function's first block: a kernel that samples one pair at two coordinates and gathers it
-/// at a third site holds one level-0 size query and one division on every committed profile. Each
-/// site multiplies by the factor (1 for a normalized sampler), so none queries or divides.
+/// in a guarded `if pixel` branch at function entry: a kernel that samples one pair at two
+/// coordinates and gathers it at a third site holds one level-0 size query and one division on
+/// every committed profile, both inside the conditional guard so normalized runtime samplers skip
+/// `OpImageQuerySizeLod` (`resinfo`) and `OpFDiv` completely.
 #[test]
 fn a_pairs_pixel_factor_is_made_once() {
-    use crate::spirv_binary::parse_bytes;
+    use crate::spirv_binary::{parse_bytes, Operand};
     use crate::spv::Op as O;
     let Some(bc) = assemble("pair", &pair_kernel()) else {
         return;
@@ -687,5 +693,38 @@ fn a_pairs_pixel_factor_is_made_once() {
             (1, 1),
             "{stem}: level-0 size queries and divisions"
         );
+        // The extended-range format test starts by subtracting the first XR format.
+        // The two samples share one decode within the guarded path. The gather has
+        // its own lane mapping. Neither decode — nor the pixel-coordinate size query
+        // and reciprocal division — should execute before its conditional guard.
+        let first = crate::metal::PixelFormat::RGB10A82PXR10.as_raw();
+        let mut first_id = None;
+        let mut guarded = false;
+        let mut decodes = 0;
+        let mut queries_after_guard = 0;
+        let mut divs_after_guard = 0;
+        for i in &parsed.instructions {
+            match i.opcode {
+                O::Constant if i.operands == [Operand::Word(first)] => first_id = i.result_id,
+                O::BranchConditional => guarded = true,
+                O::ImageQuerySizeLod => {
+                    assert!(guarded, "{stem}: ImageQuerySizeLod before the pixel guard");
+                    queries_after_guard += 1;
+                }
+                O::FDiv => {
+                    assert!(guarded, "{stem}: FDiv before the pixel guard");
+                    divs_after_guard += 1;
+                }
+                O::ISub if matches!(i.operands.last(), Some(Operand::IdRef(id)) if Some(*id) == first_id) =>
+                {
+                    assert!(guarded, "{stem}: decode before the guard");
+                    decodes += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(queries_after_guard, 1, "{stem}");
+        assert_eq!(divs_after_guard, 1, "{stem}");
+        assert_eq!(decodes, 2, "{stem}: sample and gather decodes");
     }
 }

@@ -15,6 +15,7 @@
 //! A count of 64 bits does not wrap: at one signal a nanosecond it would take 2^64 ns, about 584
 //! years.
 
+use crate::command::DeviceLoss;
 use crate::counters::Gauge;
 use crate::device::{lock, Core, Device};
 use crate::error::Error;
@@ -22,7 +23,7 @@ use crate::reaper::{Free, Job};
 use ash::vk;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 /// `MTLEvent`: a timeline semaphore that counts the event's signals, each count standing for its
@@ -48,12 +49,131 @@ pub struct SharedEvent {
     event: Event,
 }
 
+/// A weak reference to a shared event, including the lifetime of in-flight GPU uses.
+pub struct WeakSharedEvent(Weak<EventInner>);
+
+impl WeakSharedEvent {
+    /// Recovers the event while the device still owns a live reference to it.
+    pub fn upgrade(&self, device: &Device) -> Option<SharedEvent> {
+        let inner = self.0.upgrade()?;
+        inner.is_of(device.core()).then(|| SharedEvent {
+            event: Event {
+                inner,
+                device: device.clone(),
+            },
+        })
+    }
+
+    /// Whether the event still has a strong reference.
+    pub fn is_live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
+/// A monotonic shared event whose published value belongs to an external authority.
+/// Vulkan's per-event semaphore only confirms the retirement of this runtime's signals.
+pub trait SharedEventTimeline: Send + Sync {
+    /// Current published value, including CPU signals from other clients.
+    fn value(&self) -> u64;
+    /// Publishes a signal without reducing the current value.
+    fn publish(&self, value: u64) -> std::io::Result<()>;
+    /// Waits for `value()` to reach `target` within `timeout` when backed by a kernel waitqueue.
+    /// An interruption can return `Some(false)`. The runtime rechecks the value, pending
+    /// signal loss and the caller's original deadline before waiting again.
+    fn wait(&self, target: u64, timeout: Duration) -> Option<bool> {
+        let _ = (target, timeout);
+        None
+    }
+}
+
+/// Host visibility work attached to an encoded external event signal. Set it before committing
+/// the command buffer. After the GPU signal retires, the runtime settles Vulkan's mappings,
+/// runs this work, then publishes the external event value and resumes its Vulkan submissions.
+#[derive(Clone, Default)]
+pub struct EventSignalVisibility(Arc<SignalVisibility>);
+
+#[derive(Default)]
+struct VisibilityState {
+    merge: Option<Box<dyn FnOnce() + Send>>,
+    finished: bool,
+}
+
+#[derive(Default)]
+struct SignalVisibility {
+    state: Mutex<VisibilityState>,
+    changed: Condvar,
+}
+
+impl EventSignalVisibility {
+    /// Sets the backing's synchronous visibility operation. It must not call back into the
+    /// runtime or wait for further GPU work. Consecutive signals without GPU work between them
+    /// share a visibility operation.
+    pub fn set(&self, merge: impl FnOnce() + Send + 'static) {
+        let mut state = lock(&self.0.state);
+        if !state.finished {
+            state.merge = Some(Box::new(merge));
+        }
+    }
+
+    pub(crate) fn armed(&self) -> bool {
+        // Submission holds WorkState here. A merge can drop the last backing claim,
+        // whose release takes WorkState. Keep a busy write in the dependency list:
+        // synchronize() will wait for it after submission has released WorkState.
+        match self.0.state.try_lock() {
+            Ok(state) => state.merge.is_some(),
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Poisoned(err)) => err.into_inner().merge.is_some(),
+        }
+    }
+
+    /// Makes a completed use's writes visible once and waits for a concurrent merge of them.
+    pub fn synchronize(&self) {
+        let mut state = lock(&self.0.state);
+        if let Some(merge) = state.merge.take() {
+            merge();
+        }
+    }
+
+    /// A failed backing operation must never transfer data from a stale device mapping.
+    pub(crate) fn discard(&self) {
+        let merge = lock(&self.0.state).merge.take();
+        drop(merge);
+    }
+
+    pub(crate) fn finish(&self) {
+        let mut state = lock(&self.0.state);
+        state.finished = true;
+        self.0.changed.notify_all();
+    }
+
+    pub(crate) fn wait(&self) {
+        let mut state = lock(&self.0.state);
+        while !state.finished {
+            state = self
+                .0
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+pub(crate) struct PendingSignal {
+    pub(crate) serial: u64,
+    pub(crate) value: u64,
+    pub(crate) visibility: Option<EventSignalVisibility>,
+}
+
+/// Check an external value only while work is blocked on it.
+pub(crate) const EXTERNAL_EVENT_POLL: Duration = Duration::from_millis(2);
+
 /// What a listener of a shared event runs: the event's value when it fires.
 pub(crate) type Listener = Box<dyn FnOnce(u64) + Send>;
 
 /// The event itself: what command buffers and the completion thread hold.
 pub(crate) struct EventInner {
     pub(crate) semaphore: vk::Semaphore,
+    pub(crate) external: Option<Arc<dyn SharedEventTimeline>>,
     core: Arc<Core>,
     pub(crate) state: Mutex<EventState>,
     /// Signalled whenever the value the host sees rises, and at a loss.
@@ -78,10 +198,8 @@ pub(crate) struct EventState {
     observed: u64,
     /// The semaphore's count the completion thread has seen.
     observed_count: u64,
-    /// The submitted signals the completion thread has not yet seen, as their counts and their
-    /// Metal values, lowest first: both rise. One entry each, 16 bytes, which the command buffers
-    /// in flight bound: no other bound applies.
-    pub(crate) pending: VecDeque<(u64, u64)>,
+    /// Vulkan serial and published value of each unseen signal, in submission order.
+    pub(crate) pending: VecDeque<PendingSignal>,
     /// In the completion thread's watch list: while signals are pending.
     pub(crate) watched: bool,
     listeners: Vec<(u64, Listener)>,
@@ -94,12 +212,17 @@ impl Device {
     ///
     /// Err: [`Error::Vulkan`] where the semaphore cannot be made.
     pub fn new_event(&self) -> Result<Event, Error> {
+        self.event(None)
+    }
+
+    fn event(&self, external: Option<Arc<dyn SharedEventTimeline>>) -> Result<Event, Error> {
         let core = self.core();
         let semaphore = timeline(&core.device)?;
         core.counters.rise(Gauge::Events);
         Ok(Event {
             inner: Arc::new(EventInner {
                 semaphore,
+                external,
                 core: Arc::clone(core),
                 state: Mutex::new(EventState {
                     submitted: 0,
@@ -141,6 +264,18 @@ impl Device {
             event: self.new_event()?,
         })
     }
+
+    /// Makes a shared event backed by a monotonic external timeline. The runtime checks the
+    /// authoritative value before submitting waiting segments and publishes signals after a
+    /// Vulkan host wait confirmed their retirement.
+    pub fn shared_event_with_timeline(
+        &self,
+        timeline: Arc<dyn SharedEventTimeline>,
+    ) -> Result<SharedEvent, Error> {
+        Ok(SharedEvent {
+            event: self.event(Some(timeline))?,
+        })
+    }
 }
 
 /// A new timeline semaphore at 0.
@@ -171,6 +306,9 @@ impl Event {
     /// keeps it across a process's end ([`restore_signaled_value`](Self::restore_signaled_value)).
     pub fn signaled_value(&self) -> u64 {
         let inner = &self.inner;
+        if let Some(timeline) = &inner.external {
+            return timeline.value();
+        }
         let (signalled, floor) = {
             let state = lock(&inner.state);
             // A lost device answers with what was seen before the loss.
@@ -195,6 +333,15 @@ impl Event {
     /// a host wait it meets ends.
     pub fn restore_signaled_value(&self, value: u64) {
         let inner = &self.inner;
+        if let Some(timeline) = &inner.external {
+            if let Err(error) = timeline.publish(value) {
+                eprintln!("shared timeline CPU publication failed: {error}");
+                inner.lose();
+            }
+            inner.core.work.poke();
+            inner.core.done.fire(&inner.core, Arc::clone(inner));
+            return;
+        }
         let reached = {
             let mut state = lock(&inner.state);
             if value <= state.floor {
@@ -247,6 +394,49 @@ impl SharedEvent {
         let deadline = Instant::now().checked_add(timeout);
         let mut state = lock(&inner.state);
         loop {
+            if let Some(timeline) = inner.external.clone() {
+                if timeline.value() >= value {
+                    return Ok(true);
+                }
+                if state.lost {
+                    return Ok(false);
+                }
+                if own {
+                    return Err(Error::Refused(crate::Refusal::WaitOnOwnThread));
+                }
+                // The external wait sleeps on the published value. Losing a pending GPU
+                // signal wakes our condition variable, but cannot wake that other queue.
+                // Keep the caller's deadline across intervals, including an unbounded wait.
+                let interval = deadline.map_or(crate::complete::LOSS_POLL, |end| {
+                    end.saturating_duration_since(Instant::now())
+                        .min(crate::complete::LOSS_POLL)
+                });
+                if interval.is_zero() {
+                    return Ok(false);
+                }
+                drop(state);
+                if let Some(reached) = timeline.wait(value, interval) {
+                    if reached {
+                        return Ok(true);
+                    }
+                    state = lock(&inner.state);
+                    continue;
+                }
+                state = lock(&inner.state);
+                if timeline.value() >= value {
+                    return Ok(true);
+                }
+                if state.lost {
+                    return Ok(false);
+                }
+                let interval = interval.min(EXTERNAL_EVENT_POLL);
+                state = inner
+                    .changed
+                    .wait_timeout(state, interval)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                continue;
+            }
             match &inner.core.coherence {
                 None => {
                     if state.floor.max(state.observed) >= value
@@ -318,12 +508,34 @@ impl SharedEvent {
         let reached = {
             let mut state = lock(&inner.state);
             state.listeners.push((value, Box::new(listener)));
-            value <= state.observed.max(state.floor)
+            value
+                <= inner.external.as_ref().map_or_else(
+                    || state.observed.max(state.floor),
+                    |timeline| timeline.value(),
+                )
         };
         if reached {
             core.done.fire(core, Arc::clone(inner));
         }
         Ok(())
+    }
+
+    /// A weak reference that can also be recovered while a GPU command retains this event.
+    pub fn downgrade(&self) -> WeakSharedEvent {
+        WeakSharedEvent(Arc::downgrade(&self.event.inner))
+    }
+
+    /// Whether another subsystem owns this event's visible value and lifetime.
+    pub fn has_external_timeline(&self) -> bool {
+        self.event.inner.external.is_some()
+    }
+
+    /// Wakes host waiters, listeners, and the submit thread after an external timeline rose.
+    pub fn poke_external(&self) {
+        let inner = &self.event.inner;
+        inner.changed.notify_all();
+        inner.core.work.poke();
+        inner.core.done.fire(&inner.core, Arc::clone(inner));
     }
 
     /// `MTLSharedEvent` as an `MTLEvent`, for the encode calls.
@@ -417,7 +629,10 @@ impl EventInner {
     /// takes it in ([`observe`](Self::observe)): only a count a host wait confirmed is the event's.
     /// A count read that none confirmed leaves the event watched, and the round's GPU wait blocks
     /// on its next pending signal. Returns whether signals are still pending.
-    pub(crate) fn take_in(&self, fire: &mut Vec<(Listener, u64)>) -> bool {
+    pub(crate) fn take_in(
+        &self,
+        fire: &mut Vec<(Listener, u64)>,
+    ) -> Result<(bool, bool), DeviceLoss> {
         let next = self.next_pending();
         self.observe(self.confirm(next).ok(), fire)
     }
@@ -426,20 +641,52 @@ impl EventInner {
     /// reached are seen, and the event's value is the last one's. Wakes the host waits it meets,
     /// and takes out the listeners the event's value now reaches, with that value. Returns
     /// whether signals are still pending.
-    pub(crate) fn observe(&self, count: Option<u64>, fire: &mut Vec<(Listener, u64)>) -> bool {
+    pub(crate) fn observe(
+        &self,
+        counter: Option<u64>,
+        fire: &mut Vec<(Listener, u64)>,
+    ) -> Result<(bool, bool), DeviceLoss> {
         let mut state = lock(&self.state);
-        if let Some(count) = count.filter(|&count| count > state.observed_count) {
-            while let Some(&(signal, value)) = state.pending.front() {
-                if signal > count {
-                    break;
+        let mut published = false;
+        if let Some(count) = counter.filter(|&counter| counter > state.observed_count) {
+            let retired = state
+                .pending
+                .partition_point(|signal| signal.serial <= count);
+            if let (Some(timeline), Some(last)) = (&self.external, retired.checked_sub(1)) {
+                if let Some(coherence) = &self.core.coherence {
+                    coherence.signal_seen_checked(&self.core)?;
                 }
-                state.observed = value;
-                state.pending.pop_front();
+                for visibility in state
+                    .pending
+                    .iter()
+                    .take(retired)
+                    .filter_map(|signal| signal.visibility.as_ref())
+                {
+                    visibility.synchronize();
+                }
+                if let Err(error) = timeline.publish(state.pending[last].value) {
+                    eprintln!("shared timeline GPU publication failed: {error}");
+                    return Err(DeviceLoss::of("external timeline publish")(
+                        vk::Result::ERROR_DEVICE_LOST,
+                    ));
+                }
+                published = true;
+            }
+            if let Some(last) = retired.checked_sub(1) {
+                state.observed = state.pending[last].value;
+            }
+            for signal in state.pending.drain(..retired) {
+                if let Some(visibility) = signal.visibility {
+                    visibility.finish();
+                }
             }
             state.observed_count = count;
             self.changed.notify_all();
         }
-        let value = state.observed.max(state.floor);
+        let value = self.external.as_ref().map_or_else(
+            || state.observed.max(state.floor),
+            |timeline| timeline.value(),
+        );
         fire.extend(
             state
                 .listeners
@@ -449,21 +696,28 @@ impl EventInner {
         if state.pending.is_empty() {
             state.watched = false;
         }
-        state.watched
+        Ok((state.watched, published))
     }
 
     /// At a loss: the pending signals never come, so the host waits for them end.
     pub(crate) fn lose(&self) {
         let mut state = lock(&self.state);
         state.lost = true;
-        state.pending.clear();
+        for signal in state.pending.drain(..) {
+            if let Some(visibility) = signal.visibility {
+                visibility.finish();
+            }
+        }
         state.watched = false;
         self.changed.notify_all();
     }
 
     /// The count the completion thread waits for next: the lowest pending signal's.
     pub(crate) fn next_pending(&self) -> Option<u64> {
-        lock(&self.state).pending.front().map(|&(count, _)| count)
+        lock(&self.state)
+            .pending
+            .front()
+            .map(|signal| signal.serial)
     }
 }
 
@@ -477,10 +731,10 @@ impl EventState {
         if count <= self.observed_count {
             return self.observed;
         }
-        let at = self.pending.partition_point(|&(signal, _)| signal < count);
+        let at = self.pending.partition_point(|signal| signal.serial < count);
         (self.pending.get(at))
-            .filter(|&&(signal, _)| signal == count)
-            .map_or(self.observed, |&(_, value)| value)
+            .filter(|signal| signal.serial == count)
+            .map_or(self.observed, |signal| signal.value)
     }
 
     /// The count of the first signal whose Metal value reaches `value`: the count the completion
@@ -490,10 +744,8 @@ impl EventState {
         if self.observed >= value {
             return Some(self.observed_count);
         }
-        let at = self
-            .pending
-            .partition_point(|&(_, pending)| pending < value);
-        self.pending.get(at).map(|&(count, _)| count)
+        let at = self.pending.partition_point(|signal| signal.value < value);
+        self.pending.get(at).map(|signal| signal.serial)
     }
 }
 

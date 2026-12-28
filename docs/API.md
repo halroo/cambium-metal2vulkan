@@ -221,7 +221,11 @@ the runtime's, the command line's, the compile worker's and every validation too
   Metal's value, `(u · m - 384) / 510` (`m` 1023, or `65535 / 64` for a 16-bit field), a read's and
   a gather's code first taken whole, alpha's clamped to `[384, 894]`, and the quotient formed as two
   products whose sum rounds once, the sum decorated `NoContraction` so no device factors it into one
-  product: Metal's correctly rounded value at every code. A slot's word test, lane flags and
+  product: Metal's correctly rounded value at every code. A kernel's
+  `SpecKey::NoExtendedRangeSlots` defaults to false. A binder may set it true only if no
+  direct texture slot of the kernel carries a format with raw value 550 through 554. This
+  eliminates the conversion for those slots and leaves handle tests unchanged.
+  A slot's word test, lane flags and
   constants are made once per binding in the function's first block. A read the device's
   robustness bounds tests its operands, at every such read, and reads a code lane outside as 0,
   Metal's out-of-bounds texel. A sample is the
@@ -319,8 +323,9 @@ the runtime's, the command line's, the compile worker's and every validation too
   An argument buffer's texture reads the element at its ID's index masked to its low 16 bits,
   so a bad ID reads an element of the arrays ([RESOURCE-ID.md](RESOURCE-ID.md)); the change that
   first lowers an argument buffer's sampler masks its index the same way.
-  A function writes an indirect command buffer's render commands through the `gpuResourceID` an argument buffer's `command_buffer` member holds: the
-  device address of the buffer's records, laid out as `pipeline::IndirectDrawLayout` states. Any
+  A function encodes indirect commands through the `gpuResourceID` in an argument buffer's
+  `command_buffer` member. The ID is the device address of the header of a
+  `pipeline::IndirectDrawLayout` or `pipeline::IndirectDispatchLayout` buffer. Any
   other access that may reach the member's 8 bytes, such as an index past the structure that
   runs back into it, is a plain access of the argument buffer's memory there, reading or writing
   that word, as Metal's Tier 2 argument buffer is laid out as the equivalent C structure. A
@@ -329,15 +334,27 @@ the runtime's, the command line's, the compile worker's and every validation too
   its `draw_patches` (a plain draw's arguments of patches, and the factors' and the patch
   indices' addresses in the index token's place), its `draw_indexed_patches` (the same, and the
   control-point indices' address past that place) and its `reset` write them, each only where the
-  command's index is below the
-  buffer's capacity; any other indirect-command operation is
+  command's index is below the buffer's capacity.
+  Compute commands can encode `concurrent_dispatch_threadgroups`, `concurrent_dispatch_threads`
+  and `reset` for an inherited pipeline and inherited buffers. Both dispatch forms keep
+  the three grid dimensions, three local dimensions and the unit of the grid. A reset
+  clears the entire dispatch record. A nil ID or an index past the last record writes nothing.
+  Any other indirect-command operation is
   `Unsupported{GpuEncodedIndirectCommands}`. A render pipeline state made with
   `support_indirect_command_buffers` compiles its vertex function under
   `LoweringInputs::indirect_range`: it reads the execution's range at `PushField::IndirectRange`
   and its command, `PushField::IndirectSequence` (a part's sequence index) plus
   `PushField::IndirectBase` (the part's first command), a command outside the range draws nothing,
   and the function pulls every vertex attribute it reads.
-  Where the GPU writes the range, the parts' counts come from a kernel built from no Metal
+  For inherited triangles on devices with shader draw parameters, initialize the records
+  with `IndirectDrawLayout::inherited_header` and a zero-filled array of zero-slot commands.
+  A zero reset index address selects this layout. Execute the sequence at `plain_draw()`
+  with `vkCmdDrawIndirect`. Push `IndirectDrawLayout::INHERITED_SEQUENCE` as the sequence,
+  the part's first command as the base and the address of the 8-byte aligned
+  `IndirectDrawLayout::inherited_parameters` as the range. The vertex function uses
+  `DrawIndex` within the part and fetches indices for indexed draws. Plain triangles and
+  indexed triangles can share a stream. For generated commands that bind their own slots,
+  where the GPU writes the range, the parts' counts come from a kernel built from no Metal
   function, `pipeline::own_kernel(OwnKernel::ExecutionCounts, profile)`: one workgroup a part
   reads the range and writes the part's count, the commands it runs through the range's last,
   into the parameter block `pipeline::ExecutionCounts` lays out, where each part's
@@ -1403,6 +1420,17 @@ for dependency in &pipeline.dependencies {
   program stored) and a pointer made from an integer are the device address the word holds,
   unbiased and used directly, unchecked but for the null floor (below): there is no root table
   and no search. A texture's or sampler's `SlotGuestBase` is its `gpuResourceID`, unbiased.
+- With `LoweringInputs::draw_buffer_word`, a vertex function with one buffer address and
+  no instance reads or vertex fetches may also declare `PushField::DrawBufferStride(slot)`.
+  Push zero for ordinary addressing. For direct draws without instance-rate bindings a
+  nonzero byte stride multiplies Vulkan `InstanceIndex` to give the low 32 bits of the
+  biased address. The high bits come from the usual slot. Use one for a single draw
+  carrying the entire low word in `firstInstance`. For a run, the first low word must
+  divide exactly by the stride and the last must fit in 32 bits. Restore the full
+  address and zero stride before indirect or ordinary instanced draws. Lay out the
+  fragment from the compiled vertex function's `fragment_push_base()`, which includes
+  the stride when present. The earlier `DrawBufferWord` selector used `BaseInstance`
+  and cannot encode a run.
 - A kernel's bound buffer slot (section 1, `DeviceProfile::binds_kernel_buffers`) is one
   storage buffer of set 0, its binding the slot's place among the kernel's bound slots in slot
   order, and pushes `PushField::SlotBindOffset`, a `u32`: the bytes from the descriptor's first
@@ -1575,6 +1603,13 @@ for dependency in &pipeline.dependencies {
   and an interface that does not state the fact (one deserialized without it) reaches beyond its
   slots. A runtime that frees a released resource once the command buffers that may reach it
   retire needs it to know which command buffers may reach what no encoder call named.
+- With `LoweringInputs::texture_extents`, a kernel can take a directly sampled 2D colour
+  texture's size from `PushField::TextureExtent(slot)`. Supply the bound view's level-zero
+  width and height as two consecutive `u32` values on every dispatch, both zero for nil.
+  The field is optional even with the input enabled. Only explicit size queries on non-array,
+  single-sampled float slots use it under `SpecKey::NoExtendedRangeSlots`, and only when
+  the field fits without spilling. The general XR form retains image queries. Other levels
+  use the same shift and clamp as an image query. The default keeps image queries.
 - A texture slot's `rows` (`TextureSlot::rows`) says, provably, that every use of the slot is a
   read, a write or a width or height query of a plain 2D texture: never sampled, gathered,
   compared, updated by an atomic, read through a sampler or at its level views, of no 4:2:2,
@@ -1683,10 +1718,19 @@ note's entry in the precision-note catalogue).
 
 An indirect command buffer's commands are records in ordinary buffer storage
 (`bind::indirect_commands`): one format whatever the descriptor, written by the CPU. A function
-writes the render commands section 1 names, into the records `pipeline::IndirectDrawLayout`
-states, and is refused any other encoder operation,
-`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`.
-The translator replays no records.
+encodes the GPU records described in section 1. Initialize a compute buffer with
+`pipeline::IndirectDispatchLayout::header(capacity)` followed by zeroed commands. Its
+size in bytes is `IndirectDispatchLayout::command(capacity)`. A command starts at
+`IndirectDispatchLayout::command(index)`. The first 12 bytes of a threadgroup dispatch
+can feed a Vulkan indirect dispatch with a matching local size. A grid in threads
+requires the exact thread extent as well as its group counts. The consumer is responsible
+for synchronization and execution. The [runtime](../crates/metal2vulkan-runtime/README.md#compute-records)
+allocates, resets and executes these records for dispatches that inherit the pipeline and buffers.
+`OwnKernel::DispatchExecution` prepares a batch on the GPU using the parameter block of
+`pipeline::DispatchExecution`. Each output has indirect group counts, a status word and the
+exact region for a kernel lowered with `LoweringInputs::indirect_threadgroups`. Use the
+pipeline maximum as its physical width and pass the address of that region. Check the
+batch fault word after completion.
 
 ## 7. Caching
 

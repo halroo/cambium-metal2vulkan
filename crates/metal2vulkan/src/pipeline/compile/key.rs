@@ -321,6 +321,9 @@ pub fn function_key(
     if inputs.partial_threadgroups {
         h.bytes(b"partial-threadgroups");
     }
+    if inputs.indirect_threadgroups {
+        h.bytes(b"indirect-threadgroups");
+    }
     // Appended only when set, in its derived `Debug` form (an ordered map of integers and plain
     // enums, a total encoding as `inputs_encoding`'s).
     if !inputs.zeroed_colors.is_empty() {
@@ -426,6 +429,9 @@ pub fn function_key(
         h.bytes(b"word-bound-buffers")
             .bytes(format!("{:?}", inputs.word_bound_buffers).as_bytes());
     }
+    if inputs.draw_buffer_word {
+        h.bytes(b"draw-buffer-stride");
+    }
     // Appended only when set, as `signed_color_attachments`: a function lowered with every bound
     // buffer a storage buffer keeps its key.
     if inputs.uniform_constant_buffers {
@@ -480,6 +486,9 @@ pub fn function_key(
     // Appended only when set: a function compiled without the rows form keeps its key.
     if inputs.texture_rows {
         h.bytes(b"texture-rows");
+    }
+    if inputs.texture_extents {
+        h.bytes(b"texture-extents");
     }
     // Appended only when present, so a stage that links nothing keeps its key: the tag's length
     // prefix keeps the encoding unambiguous.

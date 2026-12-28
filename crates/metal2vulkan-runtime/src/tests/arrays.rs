@@ -27,6 +27,24 @@ use crate::arrays::Grants;
 use crate::error::{Error, Limit, Refusal};
 use crate::IndexClass;
 
+/// Each copy reads only initialized descriptors and extends one binding with
+/// no gap, including the last partial copy for the sampler arrays.
+#[test]
+fn default_copies_cover_each_binding_without_overlap() {
+    use crate::arrays::{default_copies, layout_counts};
+    let set = ash::vk::DescriptorSet::null();
+    let mut filled = [1_u32; 7];
+    for copy in default_copies(set) {
+        assert_eq!(copy.src_binding, copy.dst_binding);
+        let end = &mut filled[copy.dst_binding as usize];
+        assert_eq!(copy.dst_array_element, *end);
+        assert!(copy.descriptor_count > 0);
+        assert!(copy.src_array_element + copy.descriptor_count <= *end);
+        *end += copy.descriptor_count;
+    }
+    assert_eq!(filled, layout_counts());
+}
+
 /// The refusal of `result`.
 fn refusal<T: std::fmt::Debug>(result: Result<T, Error>) -> Refusal {
     match result {
@@ -446,8 +464,9 @@ mod on_device {
             let planes = core.translator.profile().second_planes();
             let inputs = !core.feedback_loop;
             let made = (buffers, planes, inputs);
-            let second = unsafe { Arrays::new(&core.device, &counters, made) }
-                .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));
+            let second =
+                unsafe { Arrays::new(&core.device, core.translator.profile(), &counters, made) }
+                    .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));
             let micros = start.elapsed().as_micros();
             assert_eq!(counters.gauges().device_samplers, 4, "{name}");
             // SAFETY: nothing used the second set 1 or a layout made from it.

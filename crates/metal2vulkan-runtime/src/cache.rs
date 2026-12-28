@@ -167,6 +167,9 @@ pub(crate) const PIPELINE_CACHE_BOUND: u64 = 256 << 20;
 /// How long pipeline creation stays quiet, no creation running and none ending, before the
 /// reaper looks at the cache: 20 ms, in nanoseconds of [`host_time`].
 const QUIET_NANOS: u64 = 20_000_000;
+/// How long an unwritten sub-2x growth stays quiet before the reaper checkpoints it to disk so
+/// long-lived daemons (e.g. WindowServer, Finder, Dock) keep incremental pipelines across reboots.
+const SETTLE_WRITE_NANOS: u64 = 10_000_000_000;
 /// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
 /// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
 /// write's file lives only for that write. A younger one, of a write another process may still
@@ -949,6 +952,15 @@ pub(crate) fn checksum(bytes: &[u8]) -> u64 {
         .fold(hash, |hash, &byte| step(hash, u64::from(byte)))
 }
 
+/// The blob's 64-bit payload checksum from its 24-byte frame header at `path`, without reading the
+/// payload itself.
+fn read_frame_sum(path: &Path) -> Option<u64> {
+    let file = File::open(path).ok()?;
+    let mut head = [0; 24];
+    read_at(&file, &mut head, 0).ok()?;
+    (&head[..8] == MAGIC).then(|| u64::from_le_bytes(head[16..24].try_into().expect("8 bytes")))
+}
+
 /// The blob's data, after its magic, its length and its checksum, where all three check.
 pub(crate) fn unframe(file: &[u8]) -> Option<&[u8]> {
     let (magic, rest) = file.split_first_chunk::<8>()?;
@@ -1063,6 +1075,8 @@ pub(crate) struct Caches {
     created: AtomicU64,
     /// Set by a creation's end, cleared by the reaper's look at the cache.
     grown: AtomicBool,
+    /// When `look_alone` first saw unwritten `< 2x` growth (`0` when clean or already written).
+    dirty_since: AtomicU64,
     /// [`PIPELINE_CACHE_BOUND`], lower in a test.
     bound: AtomicU64,
     /// The lowerings, refusals and records waiting for the reaper to write them.
@@ -1166,13 +1180,25 @@ struct Pipelines {
     /// Whether the reaper is reading and taking in the device's blob, creations going through
     /// the empty cache meanwhile.
     seeding: bool,
+    /// Size of an empty `VkPipelineCache` on this driver, so pre-seed caches that compiled
+    /// pipelines can be distinguished from untouched ones.
+    empty_size: u64,
     /// The cache creations take; none where the driver made none.
     current: Option<Arc<PipelineCache>>,
-    /// The caches a fresh one or the blob's replaced, each destroyed once no creation holds it.
+    /// The pre-seed empty cache retired when the seeded blob arrived, to be merged into `current`
+    /// once no in-flight creation holds it.
+    pre_seed: Vec<Arc<PipelineCache>>,
+    /// The caches a fresh one replaced past the bound, each destroyed once no creation holds it.
     retired: Vec<Arc<PipelineCache>>,
     /// The size of the current cache's data when the blob was last written from it, or its write
     /// skipped past the bound, or when it was made: what the next write must grow past.
     written: u64,
+    /// Payload checksum of the on-disk blob this device last seeded from or wrote, so concurrent
+    /// processes sharing `pipeline_cache_dir` merge rather than overwrite each other's blobs.
+    disk_sum: Option<u64>,
+    /// Set when `look_alone` replaced an over-bound cache with a fresh empty one so the next write
+    /// intentionally replaces the over-bound blob on disk rather than merging it back in.
+    replaced_since_write: bool,
 }
 
 /// A `VkPipelineCache` of the device's, held by each creation through it.
@@ -1376,15 +1402,20 @@ impl Caches {
             pipelines: Mutex::new(Pipelines {
                 made: false,
                 seeding: false,
+                empty_size: 0,
                 current: None,
+                pre_seed: Vec::new(),
                 retired: Vec::new(),
                 written: 0,
+                disk_sum: None,
+                replaced_since_write: false,
             }),
             made: Condvar::new(),
             creations: RwLock::new(()),
             creating: AtomicUsize::new(0),
             created: AtomicU64::new(0),
             grown: AtomicBool::new(false),
+            dirty_since: AtomicU64::new(0),
             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
             pending: Mutex::new(Pending::new(PENDING_BYTES)),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1493,7 +1524,8 @@ impl Caches {
     /// The caches a fresh one replaced and the reaper has not destroyed yet.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn retired(&self) -> usize {
-        lock(&self.pipelines).retired.len()
+        let pipelines = lock(&self.pipelines);
+        pipelines.retired.len() + pipelines.pre_seed.len()
     }
 
     /// Whether the reaper has seeded the cache from the blob, or found none to take.
@@ -1661,6 +1693,7 @@ impl Caches {
         }
         let mut pipelines = lock(&self.pipelines);
         pipelines.current = empty.map(|cache| Arc::new(PipelineCache(cache)));
+        pipelines.empty_size = size;
         pipelines.written = size;
         pipelines.made = true;
         pipelines.seeding = self.dir.is_some() && header.is_some();
@@ -1674,16 +1707,19 @@ impl Caches {
             let data = (file.as_deref())
                 .and_then(unframe)
                 .filter(|data| data.starts_with(&header));
+            let seeded_sum = data.map(checksum);
             // SAFETY: the data is what `vkGetPipelineCacheData` gave for a device of this header,
             // whole, as its length and checksum show.
             let seeded = data.and_then(|data| unsafe { make_cache(device, data) });
-            match seeded {
+            match (seeded, seeded_sum) {
                 // SAFETY: the cache is the device's, and this thread's alone.
-                Some(seeded) => unsafe { self.take_seeded(device, seeded, counters) },
-                None if file.is_some() => {
+                (Some(seeded), Some(sum)) => unsafe {
+                    self.take_seeded(device, seeded, sum, counters);
+                },
+                _ if file.is_some() => {
                     let _ = fs::remove_file(&path);
                 }
-                None => {}
+                _ => {}
             }
             let _ = self.blob.set(path);
         }
@@ -1694,9 +1730,9 @@ impl Caches {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Makes `seeded`, made from the blob, the cache creations take; the empty cache retires, and
-    /// is destroyed once no creation holds it, with what creations compiled in it. `seeded`'s size
-    /// is what the next write must grow past: the blob's.
+    /// Makes `seeded`, made from the blob, the cache creations take; the empty cache retires into
+    /// `pre_seed` so what creations compiled in it before `seed` finished merges into `seeded`
+    /// once no creation holds it. `seeded`'s size is what the next write must grow past: the blob's.
     ///
     /// # Safety
     ///
@@ -1705,6 +1741,7 @@ impl Caches {
         &self,
         device: &ash::Device,
         seeded: vk::PipelineCache,
+        seeded_sum: u64,
         counters: &Counters,
     ) {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1713,27 +1750,76 @@ impl Caches {
         let written = unsafe { data_size(device, seeded) };
         let mut pipelines = lock(&self.pipelines);
         let empty = pipelines.current.replace(Arc::new(PipelineCache(seeded)));
-        pipelines.retired.extend(empty);
+        pipelines.pre_seed.extend(empty);
         pipelines.written = written;
+        pipelines.disk_sum = Some(seeded_sum);
         pipelines.seeding = false;
         drop(pipelines);
         counters.set(Gauge::PipelineCacheBytes, written);
+        if let Some(_alone) = self.alone() {
+            // SAFETY: the caller's contract; no creation runs while `_alone` is held.
+            unsafe { self.merge_pre_seed_alone(device) };
+        }
         // SAFETY: the caller's contract.
         unsafe { self.reap(device) };
     }
 
+    /// Merges any retired pre-seed empty cache that no in-flight creation holds into `current` and
+    /// destroys it. Must be called while no creation runs (`alone` held, or during `close`).
+    ///
+    /// # Safety
+    ///
+    /// `device` is the device of the caches, and no creation runs.
+    unsafe fn merge_pre_seed_alone(&self, device: &ash::Device) {
+        let (idle, current, empty_size) = {
+            let mut pipelines = lock(&self.pipelines);
+            let (idle, held) =
+                (pipelines.pre_seed.drain(..)).partition(|old| Arc::strong_count(old) == 1);
+            pipelines.pre_seed = held;
+            (idle, pipelines.current.clone(), pipelines.empty_size)
+        };
+        if idle.is_empty() {
+            return;
+        }
+        if let Some(current) = &current {
+            let srcs: Vec<vk::PipelineCache> = idle
+                .iter()
+                .map(|old| old.0)
+                // SAFETY: the caches are the device's, and no creation holds them.
+                .filter(|&handle| unsafe { data_size(device, handle) } > empty_size)
+                .collect();
+            if !srcs.is_empty() {
+                // SAFETY: `current` and `srcs` belong to `device`, and no creation runs.
+                let _ = unsafe { device.merge_pipeline_caches(current.0, &srcs) };
+            }
+        }
+        // SAFETY: the caches are the device's, and no creation holds them.
+        unsafe { destroy(device, idle) };
+    }
+
     /// When the reaper is to look at the cache ([`Caches::look`]), at `now` in nanoseconds of
-    /// [`host_time`]: none where no creation ended since its last look; else once creation has
-    /// been quiet, no creation running and none ending, for [`QUIET_NANOS`], zero once it has.
+    /// [`host_time`]: none where no creation ended since its last look and no unwritten `< 2x`
+    /// growth is waiting; else once creation has been quiet for [`QUIET_NANOS`], or for
+    /// [`SETTLE_WRITE_NANOS`] to checkpoint incremental growth on long-lived processes.
     pub(crate) fn look_in(&self, now: u64) -> Option<Duration> {
-        if !self.grown.load(SeqCst) {
+        if self.grown.load(SeqCst) {
+            if self.creating.load(SeqCst) > 0 {
+                return Some(Duration::from_nanos(QUIET_NANOS));
+            }
+            let quiet = self.created.load(Relaxed).saturating_add(QUIET_NANOS);
+            return Some(Duration::from_nanos(quiet.saturating_sub(now)));
+        }
+        let dirty = self.dirty_since.load(Relaxed);
+        if dirty == 0 {
             return None;
         }
         if self.creating.load(SeqCst) > 0 {
-            return Some(Duration::from_nanos(QUIET_NANOS));
+            return Some(Duration::from_nanos(SETTLE_WRITE_NANOS));
         }
-        let quiet = self.created.load(Relaxed).saturating_add(QUIET_NANOS);
-        Some(Duration::from_nanos(quiet.saturating_sub(now)))
+        let due = dirty
+            .saturating_add(SETTLE_WRITE_NANOS)
+            .max(self.created.load(Relaxed).saturating_add(SETTLE_WRITE_NANOS));
+        Some(Duration::from_nanos(due.saturating_sub(now)))
     }
 
     /// [`Caches::creations`] held shared, for a creation: at once where no look holds it, else
@@ -1788,7 +1874,8 @@ impl Caches {
         self.held_alone(false);
         drop(alone);
         if let Some((path, data, size)) = write {
-            self.write(path, &data, size, counters);
+            // SAFETY: `device` is the device of the caches.
+            unsafe { self.write(device, path, &data, size, counters) };
         }
         // SAFETY: the caller's contract.
         unsafe { self.reap(device) };
@@ -1811,6 +1898,8 @@ impl Caches {
     ) -> Option<(&Path, Vec<u8>, u64)> {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         self.alone_hold.pass();
+        // SAFETY: the caller's contract.
+        unsafe { self.merge_pre_seed_alone(device) };
         let current = lock(&self.pipelines).current.clone()?;
         // SAFETY: the cache is the device's.
         let size = unsafe { data_size(device, current.0) };
@@ -1824,15 +1913,31 @@ impl Caches {
             let old = pipelines.current.replace(Arc::new(PipelineCache(fresh)));
             pipelines.retired.extend(old);
             pipelines.written = fresh_size;
+            pipelines.replaced_since_write = true;
             drop(pipelines);
+            self.dirty_since.store(0, Relaxed);
             counters.set(Gauge::PipelineCacheBytes, fresh_size);
             counters.count(Metric::PipelineCachesReplaced);
             return None;
         }
         let written = lock(&self.pipelines).written;
-        let path = self
-            .blob_to_write()
-            .filter(|_| size > written && size >= written.saturating_mul(2))?;
+        let path = self.blob_to_write()?;
+        if size <= written {
+            self.dirty_since.store(0, Relaxed);
+            return None;
+        }
+        if size < written.saturating_mul(2) {
+            let now = host_time().max(1);
+            let dirty = self.dirty_since.load(Relaxed);
+            if dirty == 0 {
+                self.dirty_since.store(now, Relaxed);
+                return None;
+            }
+            if now.saturating_sub(dirty) < SETTLE_WRITE_NANOS {
+                return None;
+            }
+        }
+        self.dirty_since.store(0, Relaxed);
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         counters.read_cache_data();
         // SAFETY: the cache is the device's.
@@ -1865,22 +1970,90 @@ impl Caches {
     }
 
     /// Writes `data`, the cache's data the driver gave at size `size`, over the device's blob at
-    /// `path`, where it is within the bound; past it, the write is skipped and counted, and `size`
-    /// kept as the last written, so a later write of the same data (the drop's after the reaper's
-    /// last write) is neither read nor counted again.
-    fn write(&self, path: &Path, data: &[u8], size: u64, counters: &Counters) {
+    /// `path`, merging with any newer on-disk blob another process wrote under the store's file
+    /// lock so concurrent processes sharing `pipeline_cache_dir` never clobber each other.
+    ///
+    /// # Safety
+    ///
+    /// `device` is the device of the caches.
+    unsafe fn write(
+        &self,
+        device: &ash::Device,
+        path: &Path,
+        data: &[u8],
+        size: u64,
+        counters: &Counters,
+    ) {
+        let bound = self.bound.load(Relaxed);
         let len = data.len() as u64;
-        if len > self.bound.load(Relaxed) {
+        if len > bound {
             counters.count(Metric::PipelineCacheWritesSkipped);
             lock(&self.pipelines).written = size;
+            self.dirty_since.store(0, Relaxed);
             return;
         }
-        if write_whole(path, &[&frame(data), data]).is_ok() {
-            counters.cache_written(24 + len);
-            lock(&self.pipelines).written = size;
-            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-            self.writes
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        let write_under_lock = || {
+            let (prev_sum, replaced) = {
+                let pipelines = lock(&self.pipelines);
+                (pipelines.disk_sum, pipelines.replaced_since_write)
+            };
+            let on_disk_sum = read_frame_sum(path);
+            let mut merged_payload: Option<Vec<u8>> = None;
+            if !replaced && on_disk_sum.is_some() && on_disk_sum != prev_sum {
+                if let Some(header) = self.header.get() {
+                    if let Some(file) = read_whole(path, None).ok().flatten() {
+                        if let Some(disk_data) = unframe(&file).filter(|d| d.starts_with(header)) {
+                            if (disk_data.len() as u64) <= bound {
+                                // SAFETY: `disk_data` and `data` come from `vkGetPipelineCacheData` on `device`.
+                                if let (Some(merged), Some(ours)) = unsafe {
+                                    (make_cache(device, disk_data), make_cache(device, data))
+                                } {
+                                    // SAFETY: temporary caches owned exclusively by this thread.
+                                    let ok =
+                                        unsafe { device.merge_pipeline_caches(merged, &[ours]) }
+                                            .is_ok();
+                                    let bytes = ok
+                                        .then(|| {
+                                            unsafe { device.get_pipeline_cache_data(merged) }.ok()
+                                        })
+                                        .flatten();
+                                    unsafe {
+                                        device.destroy_pipeline_cache(ours, None);
+                                        device.destroy_pipeline_cache(merged, None);
+                                    }
+                                    if let Some(bytes) = bytes.filter(|b| (b.len() as u64) <= bound)
+                                    {
+                                        merged_payload = Some(bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let payload: &[u8] = merged_payload.as_deref().unwrap_or(data);
+            let head = frame(payload);
+            let new_sum = u64::from_le_bytes(head[16..24].try_into().expect("8 bytes"));
+            if write_whole(path, &[&head, payload]).is_ok() {
+                counters.cache_written(24 + payload.len() as u64);
+                let mut pipelines = lock(&self.pipelines);
+                pipelines.written = size;
+                pipelines.disk_sum = Some(new_sum);
+                pipelines.replaced_since_write = false;
+                drop(pipelines);
+                self.dirty_since.store(0, Relaxed);
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            Some(())
+        };
+        if let Some(store) = &self.store {
+            if store.locked(|_| write_under_lock()).is_none() {
+                write_under_lock();
+            }
+        } else {
+            write_under_lock();
         }
     }
 
@@ -1924,6 +2097,8 @@ impl Caches {
             }
             std::thread::sleep(LAST_WRITE_STEP);
         };
+        // SAFETY: the caller's contract; no creation runs while `alone` is held.
+        unsafe { self.merge_pre_seed_alone(device) };
         let (current, written) = {
             let pipelines = lock(&self.pipelines);
             (pipelines.current.clone(), pipelines.written)
@@ -1934,6 +2109,7 @@ impl Caches {
         // SAFETY: the cache is the device's, and no creation runs while `alone` is held.
         let size = unsafe { data_size(device, current.0) };
         if size == written {
+            self.dirty_since.store(0, Relaxed);
             return;
         }
         if past() {
@@ -1946,7 +2122,8 @@ impl Caches {
         let data = unsafe { device.get_pipeline_cache_data(current.0) };
         drop(alone);
         if let Ok(data) = data {
-            self.write(path, &data, size, counters);
+            // SAFETY: the caller's contract.
+            unsafe { self.write(device, path, &data, size, counters) };
         }
     }
 
@@ -1957,6 +2134,8 @@ impl Caches {
     ///
     /// `device` is the device of the caches, and no creation runs.
     pub(crate) unsafe fn close(&self, device: &ash::Device, counters: &Counters) {
+        // SAFETY: the caller's contract.
+        unsafe { self.merge_pre_seed_alone(device) };
         let (current, written) = {
             let mut pipelines = lock(&self.pipelines);
             (pipelines.current.take(), pipelines.written)
@@ -1969,13 +2148,20 @@ impl Caches {
                 counters.read_cache_data();
                 // SAFETY: the cache is the device's.
                 if let Ok(data) = unsafe { device.get_pipeline_cache_data(current.0) } {
-                    self.write(path, &data, size, counters);
+                    // SAFETY: the caller's contract.
+                    unsafe { self.write(device, path, &data, size, counters) };
                 }
             }
         }
-        let mut pipelines = lock(&self.pipelines);
+        let (pre_seed, retired) = {
+            let mut pipelines = lock(&self.pipelines);
+            (
+                std::mem::take(&mut pipelines.pre_seed),
+                std::mem::take(&mut pipelines.retired),
+            )
+        };
         // SAFETY: the caches are the device's, and no creation runs.
-        unsafe { destroy(device, pipelines.retired.drain(..).chain(current)) };
+        unsafe { destroy(device, pre_seed.into_iter().chain(retired).chain(current)) };
         counters.set(Gauge::PipelineCacheBytes, 0);
     }
 }

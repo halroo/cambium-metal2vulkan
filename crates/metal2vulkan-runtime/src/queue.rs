@@ -19,6 +19,70 @@ pub struct CommandQueue {
     device: Device,
 }
 
+/// No Metal counterpart: the identity of one logical command buffer recorded in multiple
+/// native command buffers. A token takes no queue slot and does not keep the queue alive.
+#[derive(Clone)]
+pub struct LogicalParts {
+    queue: Weak<QueueInner>,
+    state: Arc<Mutex<PartsState>>,
+}
+
+/// No Metal counterpart: whether a native command buffer ends its logical command buffer.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogicalPartEnd {
+    /// At least one more native command buffer is expected.
+    More,
+    /// Seals the sequence of parts.
+    Last,
+}
+
+#[derive(Default)]
+struct PartsState {
+    last: u64,
+    sealed: bool,
+    admitted: bool,
+}
+
+impl LogicalParts {
+    // The calling queue's work lock serializes acceptance, admission and abandonment.
+    pub(crate) fn check(&self, queue: &Arc<QueueInner>, end: LogicalPartEnd) -> Result<(), Error> {
+        if !std::ptr::eq(self.queue.as_ptr(), Arc::as_ptr(queue)) {
+            return Err(Error::Refused(Refusal::LogicalPart));
+        }
+        let state = lock(&self.state);
+        let last = state.last;
+        if state.sealed
+            || (last == 0 && end == LogicalPartEnd::Last)
+            || (last != 0 && last != queue.last_place.load(Ordering::Relaxed))
+        {
+            return Err(Error::Refused(Refusal::LogicalPart));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn accepted(&self, place: u64, end: LogicalPartEnd) -> u64 {
+        let mut state = lock(&self.state);
+        state.last = place;
+        state.sealed = end == LogicalPartEnd::Last;
+        if state.sealed && state.admitted {
+            place
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn admit(&self) -> u64 {
+        let mut state = lock(&self.state);
+        state.admitted = true;
+        if state.sealed {
+            state.last
+        } else {
+            0
+        }
+    }
+}
+
 /// The queue itself: what its command buffers and the submit thread hold.
 pub(crate) struct QueueInner {
     max: u32,
@@ -33,6 +97,10 @@ pub(crate) struct QueueInner {
     /// the next one's kernel start is placed at the latest, as Metal schedules a queue's command
     /// buffers in order.
     pub(crate) last_scheduled: AtomicU64,
+    /// The last FIFO place added or invalidated by abandonment, under the work lock.
+    pub(crate) last_place: AtomicU64,
+    /// External waits admitted by this queue. Its next GPU use can see new host mirror bytes.
+    pub(crate) external_wait_epoch: AtomicU64,
     /// The GPU run, in nanoseconds, its next command buffer is expected to take
     /// ([`expected_run`](Self::expected_run)); `u64::MAX` before one of its command buffers
     /// retired with its GPU times.
@@ -83,6 +151,8 @@ impl Device {
                 room: Condvar::new(),
                 last_end: AtomicU64::new(0),
                 last_scheduled: AtomicU64::new(0),
+                last_place: AtomicU64::new(0),
+                external_wait_epoch: AtomicU64::new(0),
                 run: AtomicU64::new(u64::MAX),
                 retired: AtomicU64::new(0),
                 counters: core.counters.clone(),
@@ -99,6 +169,16 @@ impl Device {
 }
 
 impl CommandQueue {
+    /// No Metal counterpart: starts a sequence of command buffers committed as parts with
+    /// [`CommandBuffer::commit_part`]. It takes effect at the first part's commit. Dropping an
+    /// unsealed token adds no work or synchronization.
+    pub fn logical_parts(&self) -> LogicalParts {
+        LogicalParts {
+            queue: Arc::downgrade(&self.inner),
+            state: Arc::default(),
+        }
+    }
+
     /// `commandBuffer`: waits, as Metal does, while the queue's maximum count of its command
     /// buffers are made and not yet completed. `commandBufferWithUnretainedReferences` is the same
     /// call: what a command buffer keeps is one reference per object it uses.

@@ -136,8 +136,8 @@ pub struct LossTiming {
     /// nanoseconds of [`host_time`](crate::host_time), where the runtime timed it: a
     /// `vkQueueSubmit2` of the submit thread's, by the two clock reads around each such call
     /// ([`Metrics::submit_call_nanos`](crate::Metrics::submit_call_nanos)), and the completion
-    /// thread's wait on the GPU (a `vkWaitSemaphores` of no timeout), from a clock read before
-    /// each such wait to one at its failure. None for the runtime's other calls (its reads of the
+    /// thread's GPU wait or queue check (`vkWaitSemaphores` or `vkQueueSubmit2`), from a clock
+    /// read before the call to one at its failure. None for the runtime's other calls (its reads of the
     /// GPU's progress that do not wait, its recordings) and for a loss the consumer reports.
     pub call_nanos: Option<u64>,
     /// For a failing `vkQueueSubmit2`, whether a free of the runtime's ran beside it: the call

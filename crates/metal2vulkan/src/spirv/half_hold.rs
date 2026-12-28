@@ -235,20 +235,16 @@ fn moved_operands(inst: &Inst) -> Option<Vec<Value>> {
 }
 
 /// The operands of an operation [`hold`] may compute at 16 bits in place of its `float` one
-/// rounded; `None` for any other instruction.
+/// rounded; `None` for any other instruction. `OpDot` and `FMix` stay in `float` rounded once so
+/// drivers never expand them into 16-bit `ffma` (`mad(32) ... HF { align16 }` on Intel Gen9 ANV).
 fn rounded_operands(inst: &Inst) -> Option<Vec<Value>> {
     Some(match inst {
         Inst::Binary {
-            op: BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::VectorTimesScalar | BinOp::Dot,
+            op: BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::VectorTimesScalar,
             a,
             b,
             ..
         } => vec![*a, *b],
-        Inst::Glsl {
-            op: GlslOp::FMix,
-            args,
-            ..
-        } => args.to_vec(),
         _ => return None,
     })
 }
@@ -987,9 +983,15 @@ fn rebuild(
                 }
             }
             // An exact half's own instruction on its operands' twins, or a rounded value's at 16
-            // bits; the `f32` is the twin's widening.
+            // bits (decorated `NoContraction` so NIR does not fuse 16-bit ops into `ffma`); the
+            // `f32` is the twin's widening.
             inst if flag(&facts.half, r) || flag(&facts.rounded, r) => {
-                let inst = tw.twinned(m, inst)?;
+                let mut inst = tw.twinned(m, inst)?;
+                if flag(&facts.rounded, r) {
+                    if let Inst::Binary { contract, .. } = &mut inst {
+                        *contract = Contraction::Forbidden;
+                    }
+                }
                 let t = twin_value(m, r, block)?;
                 out.push(InstNode {
                     result: Some(t),

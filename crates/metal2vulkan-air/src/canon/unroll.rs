@@ -46,7 +46,7 @@
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::graph::{Cfg, LoopForest, LoopId};
-use crate::intrinsics::{AirIntrinsic, TexRole};
+use crate::intrinsics::{AirIntrinsic, TexOp, TexRole};
 use crate::ir::{Arena, Block, BlockId, Body, CastOp, Const, ConstId, Constant, Global};
 use crate::ir::{Callee, GlobalId, Idx, Inst, InstId, InstKind, ModuleParts, Unroll, Value};
 
@@ -67,6 +67,10 @@ pub(super) const SLICE: u32 = 256;
 
 /// The most times a loop unrolled for its texel offsets runs with the loops nested in it.
 pub(super) const OFFSET_TRIPS: u64 = 25;
+/// The most times a compact texture-tap loop unrolls with the loops nested in it.
+pub(super) const TAP_TRIPS: u64 = 16;
+/// The largest body (in instructions) of a loop unrolled for per-tap texture reads/samples.
+pub(super) const TAP_BODY_INSTS: u64 = 32;
 
 /// What a round's loops are unrolled for (the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +79,8 @@ pub(super) enum Decides {
     Branch,
     /// A texel offset of the body.
     Offset,
+    /// A short constant-trip texture filter loop whose counter feeds per-tap coordinates.
+    TextureTap,
 }
 
 /// No entry in a dense table.
@@ -570,7 +576,12 @@ fn plan(
             .get(b)
             .ok_or_else(|| invariant("loop block out of range"))?;
         size += block.len() as u64;
-        if size > UNROLLED {
+        let max_size = if decides == Decides::TextureTap {
+            TAP_BODY_INSTS
+        } else {
+            UNROLLED
+        };
+        if size > max_size {
             s.release(m);
             return Ok(None);
         }
@@ -587,8 +598,13 @@ fn plan(
         s.release(m);
         return Ok(None);
     };
-    // For its offsets: the runs of the loop and of every loop nested in it, together.
-    if decides == Decides::Offset {
+    // For its offsets or texture taps: the runs of the loop and of every loop nested in it, together.
+    if matches!(decides, Decides::Offset | Decides::TextureTap) {
+        let cap = if decides == Decides::TextureTap {
+            TAP_TRIPS
+        } else {
+            OFFSET_TRIPS
+        };
         let mut together = u64::from(trips);
         for n in forest
             .loops()
@@ -603,10 +619,14 @@ fn plan(
                 None => None,
             };
             together = nested.map_or(u64::MAX, |(t, _)| together.saturating_mul(u64::from(t)));
-            if together > OFFSET_TRIPS {
+            if together > cap {
                 s.release(m);
                 return Ok(None);
             }
+        }
+        if together > cap {
+            s.release(m);
+            return Ok(None);
         }
     }
     let Shape {
@@ -731,30 +751,61 @@ fn profitable(
         }
     }
     let mut decided = false;
-    let offsets = decides == Decides::Offset;
-    if !changed && offsets {
-        let mut ops = forest.blocks(l).flat_map(|b| body.block_insts(b));
-        decided = ops.any(|(_, inst)| {
-            texel_offset(inst).is_some_and(|o| matches!(o, Value::Inst(_)) && known(inside, o))
-        });
-    }
-    if !changed && !offsets {
-        for b in forest.blocks(l) {
-            let Some(term) = body.terminator(b) else {
-                continue;
-            };
-            let c = match term.kind {
-                InstKind::CondBr { c, .. } => c,
-                InstKind::Switch { v, .. } => v,
-                _ => continue,
-            };
-            // A loop's own exit: the innermost loop of the block is left by it.
-            let own = forest
-                .innermost(b)
-                .is_some_and(|inner| body.successors(b).any(|s| !forest.contains(inner, s)));
-            if !own && matches!(c, Value::Inst(_)) && known(inside, c) {
-                decided = true;
-                break;
+    if !changed {
+        match decides {
+            Decides::Offset => {
+                let mut ops = forest.blocks(l).flat_map(|b| body.block_insts(b));
+                decided = ops.any(|(_, inst)| {
+                    texel_offset(inst)
+                        .is_some_and(|o| matches!(o, Value::Inst(_)) && known(inside, o))
+                });
+            }
+            Decides::TextureTap => {
+                let mut has_tex_fetch = false;
+                let mut counter_feeds_body = false;
+                for b in forest.blocks(l) {
+                    let term_id = body.blocks.get(b).and_then(Block::last);
+                    for (i, inst) in body.block_insts(b) {
+                        if texture_fetch(inst) {
+                            has_tex_fetch = true;
+                        }
+                        if Some(i) != term_id
+                            && !inside.get(i.index()).copied().unwrap_or(false)
+                            && !matches!(inst.kind, InstKind::Phi { .. })
+                        {
+                            let mut reads_known_inst = false;
+                            inst.kind.for_each_value(|v| {
+                                if matches!(v, Value::Inst(_)) && known(inside, v) {
+                                    reads_known_inst = true;
+                                }
+                            });
+                            if reads_known_inst {
+                                counter_feeds_body = true;
+                            }
+                        }
+                    }
+                }
+                decided = has_tex_fetch && counter_feeds_body;
+            }
+            Decides::Branch => {
+                for b in forest.blocks(l) {
+                    let Some(term) = body.terminator(b) else {
+                        continue;
+                    };
+                    let c = match term.kind {
+                        InstKind::CondBr { c, .. } => c,
+                        InstKind::Switch { v, .. } => v,
+                        _ => continue,
+                    };
+                    // A loop's own exit: the innermost loop of the block is left by it.
+                    let own = forest.innermost(b).is_some_and(|inner| {
+                        body.successors(b).any(|s| !forest.contains(inner, s))
+                    });
+                    if !own && matches!(c, Value::Inst(_)) && known(inside, c) {
+                        decided = true;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -766,6 +817,24 @@ fn profitable(
         }
     }
     Ok(decided)
+}
+
+/// Whether `inst` is a texture sample, gather, or texel read intrinsic.
+fn texture_fetch(inst: &Inst) -> bool {
+    let InstKind::Call(call) = &inst.kind else {
+        return false;
+    };
+    let Callee::Air {
+        op: AirIntrinsic::Texture(t),
+        ..
+    } = &call.callee
+    else {
+        return false;
+    };
+    matches!(
+        t.op,
+        TexOp::Sample { .. } | TexOp::SampleGrad { .. } | TexOp::Gather { .. } | TexOp::Read
+    )
 }
 
 /// The texel offset a texture operation `inst` reads, if it reads one.

@@ -857,7 +857,7 @@ codec_enum! {
         ObjectLocalSize(f0), ObjectFlatLocalSize, ObjectMultiRegion, SamplerMinLevel(f0),
         DeepThreadgroup,
         WorkgroupSize(f0), TexelBufferWords { stage, handles },
-        TextureRows { stage },
+        TextureRows { stage }, NoExtendedRangeSlots,
     }
     PushField {
         DispatchRegion, BaseVertexInstance,
@@ -895,6 +895,9 @@ codec_enum! {
         FetchedPlane { color },
         TextureRows(f0),
         RowsTable,
+        DrawBufferWord(f0),
+        DrawBufferStride(f0),
+        TextureExtent(f0),
     }
     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
 }

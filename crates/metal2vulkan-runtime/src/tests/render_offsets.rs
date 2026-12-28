@@ -57,7 +57,7 @@ fn indexes_offset_uses_by_stage_and_slot() {
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use super::super::{fill_push, RenderCommandEncoder};
+    use super::super::{fill_push, RenderCommandEncoder, FRAGMENT};
     use crate::buffer::BufferObject;
     use crate::tests::command::on_device::each_device_in_both_forms;
     use crate::tests::draw::on_device::{
@@ -141,6 +141,138 @@ mod on_device {
     }
 
     #[test]
+    fn a_draw_word_restores_the_address_across_indirect_and_instanced_draws() {
+        use crate::tests::draw::on_device::{floats, read};
+        use metal2vulkan::pipeline::{ColorAttachmentDescriptor, RenderPipelineDescriptor};
+        let Some(rect) = library(&engine_dir().join("tob_renders.ll")) else {
+            return;
+        };
+        each_device_in_both_forms(Label::DrawOffsetWord, |name, _, device| {
+            let exercise = || -> Result<(), Box<dyn std::error::Error>> {
+                let format = PixelFormat::RGBA8Unorm;
+                let function = |entry| {
+                    StageSource::Function(FunctionDescriptor::new(
+                        rect.function(entry).expect("rectangle fixture"),
+                    ))
+                };
+                let mut desc = RenderPipelineDescriptor::new(function("tob_rect"));
+                desc.fragment = Some(function("tob_solid"));
+                desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
+                let pipeline = state(name, &device, &desc);
+                assert!(pipeline.inner.compiled.draws.draw_word.is_some());
+                // Cover four adjacent columns. A stale address redraws the wrong column.
+                let mut buffers = Buffers::new(&device);
+                let positions = buffers.of(
+                    &device,
+                    &floats(&[
+                        -1., -1., -0.5, 1., -0.5, -1., 0., 1., 0., -1., 0.5, 1., 0.5, -1., 1., 1.,
+                    ]),
+                );
+                let red = buffers.of(&device, &floats(&[1., 0., 0., 1.]));
+                let green = buffers.of(&device, &floats(&[0., 1., 0., 1.]));
+                let args = buffers.of(&device, &[6u32, 1, 0, 9].map(u32::to_le_bytes).concat());
+                let color = target(&device, format, TextureUsage::RENDER_TARGET);
+                let queue = device.new_command_queue(4)?;
+                let commands = queue.command_buffer()?;
+                let mut encoder = commands.render_command_encoder(&pass(&color, None))?;
+                encoder.set_render_pipeline_state(&pipeline)?;
+                encoder.set_fragment_buffer(Some(&red), 0, 0)?;
+                encoder.set_vertex_buffer(Some(&positions), 0, 0)?;
+                let triangle = PrimitiveType::Triangle;
+                {
+                    let mut group = encoder.vertex_draws();
+                    assert!(group.draw_primitives_with_offsets(triangle, 0, 6, 0, 16, 4)?);
+                    compare_full_push(group.encoder);
+                }
+                // Without rebinding the vertex buffer only the last column changes.
+                encoder.set_fragment_buffer(Some(&green), 0, 0)?;
+                draw(&mut encoder, 6)?;
+                encoder.end_encoding();
+                run(name, &commands);
+                for (i, pixel) in read(&color, 4).chunks_exact(4).enumerate() {
+                    let x = i % crate::tests::draw::on_device::SIDE as usize;
+                    assert_eq!(
+                        pixel,
+                        if x < 6 {
+                            [255, 0, 0, 255]
+                        } else {
+                            [0, 255, 0, 255]
+                        }
+                    );
+                }
+
+                let commands = queue.command_buffer()?;
+                let mut encoder = commands.render_command_encoder(&pass(&color, None))?;
+                encoder.set_render_pipeline_state(&pipeline)?;
+                encoder.set_fragment_buffer(Some(&red), 0, 0)?;
+                encoder.set_vertex_buffer(Some(&positions), 0, 0)?;
+                for (index, stride, len) in [
+                    (0, 0, 4),
+                    (0, 1, 4),
+                    (0, 16, 5),
+                    (31, 16, 4),
+                    (0, 16, u32::MAX),
+                ] {
+                    assert!(!encoder
+                        .vertex_draws()
+                        .draw_primitives_with_offsets(triangle, 0, 6, index, stride, len)?);
+                    compare_full_push(&encoder);
+                }
+                {
+                    let mut group = encoder.vertex_draws();
+                    let triangle = PrimitiveType::Triangle;
+                    group.set_vertex_buffer(Some(&positions), 0, 0)?;
+                    group.draw_primitives(triangle, 0, 0)?;
+                    assert!(group.ready.is_none());
+                    group.draw_primitives(triangle, 0, 6)?;
+                    assert_eq!(group.ready, Some(triangle));
+                    group.set_vertex_buffer(Some(&positions), 16, 0)?;
+                    group.draw_primitives(triangle, 0, 3)?;
+                    group.draw_primitives(triangle, 3, 3)?;
+                    assert_eq!(group.repeats, 2);
+                    assert_eq!(group.encoder.building().last_draw_push, None);
+                    compare_full_push(group.encoder);
+                    group.set_vertex_buffer(Some(&positions), 1, 0)?;
+                    assert!(matches!(
+                        group.draw_primitives(triangle, 0, 6),
+                        Err(Error::Refused(Refusal::BufferOffsetAlignment {
+                            index: 0,
+                            offset: 1,
+                            ..
+                        }))
+                    ));
+                    assert!(group.ready.is_none());
+                    group.set_vertex_buffer(Some(&positions), 16, 0)?;
+                    group.draw_primitives(triangle, 0, 3)?;
+                    group.draw_primitives(PrimitiveType::Line, 0, 1)?;
+                    assert_eq!(group.ready, Some(PrimitiveType::Line));
+                    group.set_vertex_buffer(Some(&red), 0, 0)?;
+                    group.draw_primitives(PrimitiveType::Line, 0, 1)?;
+                    assert_eq!(group.repeats, 2);
+                }
+                compare_full_push(&encoder);
+                encoder.set_vertex_buffer(Some(&positions), 32, 0)?;
+                encoder.draw_primitives_indirect(PrimitiveType::Triangle, &args, 0)?;
+                assert!(encoder.building().last_draw_push.is_some());
+                encoder.set_vertex_buffer_offset(48, 0)?;
+                encoder.draw_primitives(PrimitiveType::Triangle, 0, 6, 2, 7)?;
+                compare_full_push(&encoder);
+                draw(&mut encoder, 6)?;
+                assert!(encoder.building().last_draw_push.is_some());
+                compare_full_push(&encoder);
+                encoder.end_encoding();
+                run(name, &commands);
+                assert!(read(&color, 4)
+                    .chunks_exact(4)
+                    .all(|pixel| pixel == [255, 0, 0, 255]));
+                Ok(())
+            };
+            let result = exercise();
+            assert!(result.is_ok(), "{name}: {result:?}");
+        });
+    }
+
+    #[test]
     fn draws_from_the_same_buffers_with_new_offsets() {
         let (Some(examples), Some(colors), Some(attributes)) = (
             examples(),
@@ -175,6 +307,7 @@ mod on_device {
                     .insert(0, VertexBufferLayoutDescriptor::new(Some(32)));
                 desc.vertex_descriptor = Some(vertex);
                 let fixed = state(name, &device, &desc);
+                assert!(fixed.inner.compiled.draws.draw_word.is_none());
 
                 let mut buffers = Buffers::new(&device);
                 let data = buffers.of(&device, &[0; 256]);
@@ -246,6 +379,26 @@ mod on_device {
                 draw(&mut encoder, 3)?;
                 compare_full_push(&encoder);
 
+                // Inline constant bytes on the same ring buffer with unchanged length and stride
+                // keep fast_state / facts.held / push_filled via dirty_offsets.
+                encoder.set_fragment_bytes(&[1u8; 32], 0)?;
+                assert!(!encoder.facts.held && !encoder.push_filled && encoder.fast_state.is_none());
+                draw(&mut encoder, 3)?;
+                assert!(encoder.facts.held && encoder.push_filled && encoder.fast_state.is_some());
+                let bytes_first = encoder.push.clone();
+                encoder.set_fragment_bytes(&[2u8; 32], 0)?;
+                assert!(encoder.facts.held && encoder.push_filled && encoder.fast_state.is_some());
+                assert_ne!(encoder.dirty_offsets[FRAGMENT], 0);
+                draw(&mut encoder, 3)?;
+                assert_eq!(encoder.dirty_offsets, [0; crate::render::TABLES]);
+                assert_ne!(encoder.push, bytes_first);
+                compare_full_push(&encoder);
+                // Changing inline byte length invalidates cached state and takes the full path.
+                encoder.set_fragment_bytes(&[3u8; 48], 0)?;
+                assert!(!encoder.facts.held && !encoder.push_filled && encoder.fast_state.is_none());
+                draw(&mut encoder, 3)?;
+                compare_full_push(&encoder);
+
                 encoder.set_vertex_buffer_offset(64, 0)?;
                 encoder.set_render_pipeline_state(&fixed)?;
                 assert!(!encoder.facts.held && !encoder.push_filled);
@@ -256,6 +409,20 @@ mod on_device {
                 encoder.set_vertex_buffer_offset(96, 0)?;
                 draw(&mut encoder, 3)?;
                 assert_eq!(encoder.facts.vertex[0].2, old + 32);
+
+                encoder.set_vertex_bytes(&[0u8; 64], 0)?;
+                assert!(!encoder.facts.held && !encoder.push_filled);
+                draw(&mut encoder, 3)?;
+                let old_bytes = encoder.facts.vertex[0].2;
+                encoder.set_vertex_bytes(&[1u8; 64], 0)?;
+                assert!(encoder.facts.held && encoder.push_filled && encoder.fast_state.is_some());
+                draw(&mut encoder, 3)?;
+                assert!(encoder.facts.vertex[0].2 > old_bytes);
+                compare_full_push(&encoder);
+                encoder.set_vertex_bytes_with_attribute_stride(&[2u8; 64], 32, 0)?;
+                assert!(!encoder.facts.held && !encoder.push_filled);
+                encoder.set_vertex_buffer(Some(&data), 64, 0)?;
+                draw(&mut encoder, 3)?;
                 encoder.set_vertex_buffer_offset(data.length(), 0)?;
                 assert!(matches!(
                     draw(&mut encoder, 0),

@@ -234,7 +234,7 @@ pub use slot::max_levels;
 pub use slot::{
     finish, heap_layout_features, HeapPlan, ImageDecl, ReadCheck, SlotPlan, TexelClass,
 };
-pub(crate) use slot::{identity_class, image_class};
+pub(crate) use slot::{identity_class, image_class, push_extents};
 use std::borrow::Cow;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -974,7 +974,10 @@ pub fn declare(
     // slot or through a handle, and the alpha planes of the color attachments it reads so
     // (`fragment::color`'s `PushField::FetchedPlane`).
     let slots = &plan.families.texture.slots;
-    let sampled = |index: u32| (plan.families.sampler.identity.keys()).any(|k| k.texture == index);
+    let sampled = |index: u32| {
+        (plan.families.sampler.identity.keys()).any(|k| k.texture == index)
+            || (plan.families.sampler.slot_heap_identity.keys()).any(|k| k.texture == index)
+    };
     if plan.families.access.heap_two_plane
         || (slots.iter()).any(|(&i, s)| s.two_plane && (s.decl.is_some() || sampled(i)))
         || !plan.families.fragment.plane_fetches.is_empty()
@@ -982,7 +985,9 @@ pub fn declare(
         d.planes = Some(planes::declare(mb, plan.stage)?);
     }
     // And each sampled slot's class (`sampler::IdentitySampling`), which no read declares.
-    for i in plan.families.sampler.identity.values() {
+    for i in (plan.families.sampler.identity.values())
+        .chain(plan.families.sampler.slot_heap_identity.values())
+    {
         if let std::collections::btree_map::Entry::Vacant(e) = d.heap.entry(i.class) {
             e.insert(heap_array(mb, plan.stage, i.class, i.image)?);
         }
@@ -2469,7 +2474,10 @@ fn select_query(
             extended_range(cx, image)?,
             Some(crate::metal::format::ExtendedRange::Planes { .. })
         );
-    mark(cx, image, |u| u.query = true);
+    mark(cx, image, |u| {
+        u.query = true;
+        u.size |= matches!(kind, QueryKind::Size { .. });
+    });
     Ok(TextureStrategy::Query(QueryOp {
         image,
         kind,

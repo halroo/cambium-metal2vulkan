@@ -1247,6 +1247,44 @@ fn typed_pointer_records_without_their_types_read_as_with_them() {
     unsupported(legacy(1, (4, vec![rel(8, 4), rel(8, 2), rel(8, 3)])), 4);
 }
 
+/// Old ALLOCA carries a pointer type. A following type-less load must recover the allocated
+/// element, and the result's address space still comes from the record or the data layout.
+#[test]
+fn typed_pointer_alloca_recovers_the_element_for_a_later_load() {
+    let decode_body = |ty, flags: u64, space: Option<u64>| {
+        let mut allocation = vec![ty, 0, 3, flags | 3];
+        allocation.extend(space);
+        decode(&typed_module(&[
+            (1, vec![1]),
+            (19, allocation), // %8 = alloca i32, i32 1, align 4
+            (44, vec![rel(9, 8), rel(9, 6), 3, 0]), // store i32 %i, ptr %8
+            (20, vec![rel(9, 8), 3, 0]), // %9 = load from %8
+            (10, vec![]),
+        ]))
+    };
+    let explicit = decode_body(0, 1 << 6, None).unwrap();
+    verify_module_level(&explicit).unwrap();
+    // Type 12 is i32 addrspace(1)*, whose pointee is type 0.
+    assert_eq!(decode_body(12, 0, None).unwrap(), explicit);
+    assert_eq!(decode_body(12, 0, Some(0)).unwrap(), explicit);
+    assert_eq!(
+        decode_body(12, 0, Some(1)).unwrap(),
+        decode_body(0, 1 << 6, Some(1)).unwrap()
+    );
+    // Opaque, scalar, aggregate and missing types cannot supply a pointer's element.
+    for ty in [11, 0, 4, u64::MAX] {
+        let e = decode_body(ty, 0, None).unwrap_err();
+        assert_eq!(bitcode_kind(&e), Some(&BitcodeError::BadType), "{e}");
+    }
+    for flag in [1 << 5, 1 << 7] {
+        let e = decode_body(12, flag, None).unwrap_err();
+        assert_eq!(
+            unsupported_feature(&e),
+            Some(&Feature::Instruction { code: 19 })
+        );
+    }
+}
+
 /// [`prefix`]'s module with its metadata spelled as writers before LLVM 4.0 spell it: type 6
 /// `metadata`, then a first `METADATA` block with `STRING_OLD` 0 `llvm.loop.mustprogress`,
 /// `OLD_NODE` 1 `!{i32 0, i32 7}` and the `KIND` records of `range` (0) and `llvm.loop` (1), and

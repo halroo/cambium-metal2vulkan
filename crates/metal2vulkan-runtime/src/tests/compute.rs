@@ -81,6 +81,7 @@ pub(crate) mod on_device {
                 (2, Constant::Threadgroup(SpecKey::LocalSize(Axis::Z))),
             ],
             words: None,
+            specializes_xr: false,
             threadgroups: Vec::new(),
             max_total_threads: 1024,
             metal_max_total_threads: 1024,
